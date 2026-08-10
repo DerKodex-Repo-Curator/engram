@@ -29,3 +29,5 @@ Thumbs.db
 engram-dev
 .atl/
 .release-notes-beta.md
+.env
+*.bak.*

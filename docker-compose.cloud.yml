@@ -15,8 +15,9 @@ services:
       retries: 10
     volumes:
       - engram-cloud-pg:/var/lib/postgresql/data
+    restart: unless-stopped
 
-  cloud:
+  engram-cloud:
     build:
       context: .
       dockerfile: docker/cloud/Dockerfile
@@ -26,14 +27,46 @@ services:
         condition: service_healthy
     environment:
       ENGRAM_DATABASE_URL: postgres://engram:engram_dev@postgres:5432/engram_cloud?sslmode=disable
-      ENGRAM_JWT_SECRET: engram-dev-jwt-secret-for-local-smoke-1234
-      ENGRAM_CLOUD_INSECURE_NO_AUTH: "1"
-      ENGRAM_CLOUD_ALLOWED_PROJECTS: smoke-project
+      ENGRAM_JWT_SECRET: ${ENGRAM_JWT_SECRET:?set ENGRAM_JWT_SECRET in .env}
+      ENGRAM_CLOUD_TOKEN: ${ENGRAM_CLOUD_TOKEN:?set ENGRAM_CLOUD_TOKEN in .env}
+      ENGRAM_CLOUD_ALLOWED_PROJECTS: "agent-framework-ollama,anchor-comfyui-oss,architecture-knowledge-starter,blazor-a2ui,browsebr,comfyui-nvidia-docker,comfyui-remote-nodes,dedupar-oss,deepnipple,dnirecognitionblazorcomponent,engram,fantasy-name-generator,gentle-ai,github-activity-generator-main,hf-cache,higgs-audio-vllm-omni,homelab,lightfaas,llm-council,local-moltbook,local-ollama,lupine,maestroplus,maf-ollama,moss tts,nanoagente,ohmyrag,openclaw-jarvis,openclaw-mauri,openclaw-sonny,photoai,queuestack,qwen3-tts-openai-fastapi,rclone,sddstack,siriollama,smrtr,squad-commerce,storyteller-ai,tiktok-dl-2,tiktok-scraper,torproxy,u2dwnldr,upstream,visipics,vui,workflows,worklog,worklog.ios,wso2"
+      ENGRAM_CLOUD_INSECURE_NO_AUTH: "0"
       ENGRAM_CLOUD_HOST: 0.0.0.0
       ENGRAM_PORT: "18080"
-    ports:
-      - "127.0.0.1:18080:18080"
+    #ports:
+    #  - "127.0.0.1:18080:18080"
     command: ["cloud", "serve"]
+    network_mode: "service:ts-engram-cloud"
+    restart: unless-stopped
+
+  ts-engram-cloud:
+    container_name: ts-engram-cloud
+    image: tailscale/tailscale:latest
+    hostname: ${TS_HOSTNAME}
+    environment:
+      - TS_ENABLE_HEALTH_CHECK=true
+    cap_add:
+      - NET_ADMIN
+      - NET_RAW
+    volumes:
+      - tailscale-state:/var/lib/tailscale
+      - tailscale-socket:/var/run/tailscale
+      - /dev/net/tun:/dev/net/tun
+    command: >
+      sh -c "
+        tailscaled --state=/var/lib/tailscale/tailscaled.state --tun=userspace-networking &
+        sleep 30 &&
+        tailscale up --authkey=${TS_AUTH_KEY} --hostname=${TS_HOSTNAME} --login-server=${TS_LOGIN_SERVER} &&
+        tailscale web
+      "
+    restart: unless-stopped
+    healthcheck:
+      test: tailscale status && tailscale ip -4 || exit 1
+      interval: 5m
+      retries: 20
+      start_period: 5m
 
 volumes:
+  tailscale-state:
+  tailscale-socket:
   engram-cloud-pg:
