@@ -11,11 +11,13 @@ import (
 	"strings"
 	"testing"
 
-	cloudauth "github.com/Gentleman-Programming/engram/internal/cloud/auth"
-	"github.com/Gentleman-Programming/engram/internal/cloud/cloudstore"
-	"github.com/Gentleman-Programming/engram/internal/cloud/dashboard"
-	"github.com/Gentleman-Programming/engram/internal/store"
-	engramsync "github.com/Gentleman-Programming/engram/internal/sync"
+	cloudauth "github.com/Gentleman-Programming/engram/v2/internal/cloud/auth"
+	"github.com/Gentleman-Programming/engram/v2/internal/cloud/chunkcodec"
+	"github.com/Gentleman-Programming/engram/v2/internal/cloud/cloudstore"
+	"github.com/Gentleman-Programming/engram/v2/internal/cloud/dashboard"
+	"github.com/Gentleman-Programming/engram/v2/internal/cloud/remote"
+	"github.com/Gentleman-Programming/engram/v2/internal/store"
+	engramsync "github.com/Gentleman-Programming/engram/v2/internal/sync"
 )
 
 type fakeStore struct {
@@ -165,7 +167,7 @@ func TestHandlerMountsDashboardAndHealth(t *testing.T) {
 }
 
 func TestHandlerSyncPushPullRoundTrip(t *testing.T) {
-	st := &fakeStore{}
+	st := &fakeStore{manifest: engramsync.Manifest{Version: 2}}
 	srv := New(st, fakeAuth{}, 0)
 
 	payload := []byte(`{"sessions":[{"id":"s-1","directory":"/tmp/s-1"}]}`)
@@ -191,6 +193,9 @@ func TestHandlerSyncPushPullRoundTrip(t *testing.T) {
 	if err := json.Unmarshal(pullManifest.Body.Bytes(), &manifest); err != nil {
 		t.Fatalf("decode manifest: %v", err)
 	}
+	if manifest.Version != 2 {
+		t.Fatalf("expected /sync/pull manifest version 2, got %d", manifest.Version)
+	}
 	if len(manifest.Chunks) != 1 || manifest.Chunks[0].ID != chunkID {
 		t.Fatalf("unexpected manifest %+v", manifest.Chunks)
 	}
@@ -206,6 +211,250 @@ func TestHandlerSyncPushPullRoundTrip(t *testing.T) {
 	if string(bytes.TrimSpace(pullChunk.Body.Bytes())) != string(normalizedPayload) {
 		t.Fatalf("unexpected chunk body=%q", pullChunk.Body.String())
 	}
+}
+
+func TestRemoteTransportReadsV2ManifestAndBootstrapProjectVerifies(t *testing.T) {
+	server := httptest.NewServer(New(&fakeStore{manifest: engramsync.Manifest{Version: 2}}, fakeAuth{}, 0).Handler())
+	t.Cleanup(server.Close)
+
+	transport, err := remote.NewRemoteTransport(server.URL, "", "proj-a")
+	if err != nil {
+		t.Fatalf("create remote transport: %v", err)
+	}
+	manifest, err := transport.ReadManifest()
+	if err != nil {
+		t.Fatalf("read manifest through remote transport: %v", err)
+	}
+	if manifest.Version != 2 {
+		t.Fatalf("remote manifest version = %d, want 2", manifest.Version)
+	}
+
+	cfg, err := store.DefaultConfig()
+	if err != nil {
+		t.Fatalf("default store config: %v", err)
+	}
+	cfg.DataDir = t.TempDir()
+	local, err := store.New(cfg)
+	if err != nil {
+		t.Fatalf("create local store: %v", err)
+	}
+	t.Cleanup(func() { _ = local.Close() })
+	if err := local.CreateSessionWithOwnershipMode("project-owned", "proj-a", "/tmp/project-owned", store.SessionOwnershipProjectOwned); err != nil {
+		t.Fatalf("create project-owned session: %v", err)
+	}
+
+	result, err := engramsync.BootstrapProject(local, transport, engramsync.UpgradeBootstrapOptions{Project: "proj-a", CreatedBy: "test"})
+	if err != nil {
+		t.Fatalf("bootstrap project through remote transport: %v", err)
+	}
+	if result.Stage != store.UpgradeStageBootstrapVerified {
+		t.Fatalf("bootstrap stage = %q, want %q", result.Stage, store.UpgradeStageBootstrapVerified)
+	}
+}
+
+func TestHandlerSyncCompressedPushPullRoundTrip(t *testing.T) {
+	st := &fakeStore{}
+	srv := New(st, fakeAuth{}, 0)
+	const sentinel = "WAF-SENTINEL-738"
+	payload := []byte(`{"sessions":[{"id":"s-1","directory":"/tmp/s-1"}],"observations":[{"sync_id":"o-1","session_id":"s-1","type":"discovery","title":"sentinel observation","content":"` + sentinel + `","scope":"project"}]}`)
+	pushPayload := []byte(`{"project":"proj-a","created_by":"tester","data":` + string(payload) + `}`)
+	wireBody, err := chunkcodec.EncodeCompressedEnvelope(pushPayload)
+	if err != nil {
+		t.Fatalf("EncodeCompressedEnvelope: %v", err)
+	}
+	if bytes.Contains(wireBody, []byte(sentinel)) {
+		t.Fatal("compressed push body exposed observation text")
+	}
+
+	pushRec := httptest.NewRecorder()
+	pushReq := httptest.NewRequest(http.MethodPost, "/sync/push", bytes.NewReader(wireBody))
+	pushReq.Header.Set("Content-Type", chunkcodec.CompressedEnvelopeContentType())
+	srv.Handler().ServeHTTP(pushRec, pushReq)
+	if pushRec.Code != http.StatusOK {
+		t.Fatalf("expected compressed /sync/push=200, got %d body=%q", pushRec.Code, pushRec.Body.String())
+	}
+
+	normalizedPayload, err := coerceChunkProject(payload, "proj-a")
+	if err != nil {
+		t.Fatalf("coerce payload: %v", err)
+	}
+	chunkID := chunkIDFromPayload(normalizedPayload)
+	pullRec := httptest.NewRecorder()
+	pullReq := httptest.NewRequest(http.MethodGet, "/sync/pull/"+chunkID+"?project=proj-a", nil)
+	pullReq.Header.Set("Accept", chunkcodec.CompressedEnvelopeContentType())
+	srv.Handler().ServeHTTP(pullRec, pullReq)
+	if pullRec.Code != http.StatusOK {
+		t.Fatalf("expected compressed /sync/pull=200, got %d body=%q", pullRec.Code, pullRec.Body.String())
+	}
+	if pullRec.Header().Get("Content-Type") != chunkcodec.CompressedEnvelopeContentType() {
+		t.Fatalf("Content-Type = %q, want compressed envelope", pullRec.Header().Get("Content-Type"))
+	}
+	if bytes.Contains(pullRec.Body.Bytes(), []byte(sentinel)) {
+		t.Fatal("compressed pull body exposed observation text")
+	}
+	decoded, err := chunkcodec.DecodeCompressedEnvelope(pullRec.Body.Bytes(), chunkcodec.DefaultMaxDecodedBytes)
+	if err != nil {
+		t.Fatalf("DecodeCompressedEnvelope: %v", err)
+	}
+	if !bytes.Equal(decoded, normalizedPayload) {
+		t.Fatalf("decoded pull payload = %q, want %q", decoded, normalizedPayload)
+	}
+}
+
+func TestHandlerPullChunkCompressionNegotiationAndDecodedSizeLimit(t *testing.T) {
+	const chunkID = "chunk-1"
+	makePayload := func(size int) []byte {
+		prefix := []byte(`{"padding":"`)
+		suffix := []byte(`"}`)
+		return append(append(prefix, bytes.Repeat([]byte("x"), size-len(prefix)-len(suffix))...), suffix...)
+	}
+
+	tests := []struct {
+		name             string
+		accept           string
+		payload          []byte
+		wantContentType  string
+		wantVary         string
+		wantCacheControl string
+	}{
+		{
+			name:             "decoded payload at client limit is compressed",
+			accept:           chunkcodec.CompressedEnvelopeContentType(),
+			payload:          makePayload(int(chunkcodec.DefaultMaxDecodedBytes)),
+			wantContentType:  chunkcodec.CompressedEnvelopeContentType(),
+			wantVary:         "Accept",
+			wantCacheControl: "no-store",
+		},
+		{
+			name:             "decoded payload over client limit falls back to legacy JSON",
+			accept:           chunkcodec.CompressedEnvelopeContentType(),
+			payload:          makePayload(int(chunkcodec.DefaultMaxDecodedBytes) + 1),
+			wantContentType:  "application/json",
+			wantVary:         "Accept",
+			wantCacheControl: "no-store",
+		},
+		{
+			name:             "quality zero falls back to legacy JSON",
+			accept:           chunkcodec.CompressedEnvelopeContentType() + "; q=0",
+			payload:          []byte(`{"sessions":[]}`),
+			wantContentType:  "application/json",
+			wantVary:         "Accept",
+			wantCacheControl: "no-store",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			srv := New(&fakeStore{chunks: map[string][]byte{chunkID: tt.payload}}, fakeAuth{}, 0)
+			rec := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodGet, "/sync/pull/"+chunkID+"?project=proj-a", nil)
+			req.Header.Set("Accept", tt.accept)
+			srv.Handler().ServeHTTP(rec, req)
+
+			if rec.Code != http.StatusOK {
+				t.Fatalf("status = %d, want %d body=%q", rec.Code, http.StatusOK, rec.Body.String())
+			}
+			if got := rec.Header().Get("Content-Type"); got != tt.wantContentType {
+				t.Fatalf("Content-Type = %q, want %q", got, tt.wantContentType)
+			}
+			if got := rec.Header().Get("Vary"); got != tt.wantVary {
+				t.Fatalf("Vary = %q, want %q", got, tt.wantVary)
+			}
+			if got := rec.Header().Get("Cache-Control"); got != tt.wantCacheControl {
+				t.Fatalf("Cache-Control = %q, want %q", got, tt.wantCacheControl)
+			}
+			body := rec.Body.Bytes()
+			if tt.wantContentType == chunkcodec.CompressedEnvelopeContentType() {
+				var err error
+				body, err = chunkcodec.DecodeCompressedEnvelope(body, chunkcodec.DefaultMaxDecodedBytes)
+				if err != nil {
+					t.Fatalf("DecodeCompressedEnvelope: %v", err)
+				}
+			}
+			if !bytes.Equal(body, tt.payload) {
+				t.Fatalf("response payload length = %d, want %d", len(body), len(tt.payload))
+			}
+		})
+	}
+}
+
+func TestHandlerCompressedPushRejectsMalformedUnsupportedAndDecodedSizeLimitedPayloads(t *testing.T) {
+	tests := []struct {
+		name        string
+		body        []byte
+		contentType string
+		limit       int64
+		wantStatus  int
+	}{
+		{
+			name:        "malformed compressed payload",
+			body:        []byte("not-gzip"),
+			contentType: chunkcodec.CompressedEnvelopeContentType(),
+			limit:       1024,
+			wantStatus:  http.StatusBadRequest,
+		},
+		{
+			name:        "unsupported envelope version",
+			body:        []byte(`{}`),
+			contentType: chunkcodec.CompressedEnvelopeMediaType + "; version=2",
+			limit:       1024,
+			wantStatus:  http.StatusUnsupportedMediaType,
+		},
+		{
+			name:        "decoded payload exceeds limit",
+			body:        mustEncodeCompressedEnvelope(t, []byte(`{"project":"proj-a","data":"`+strings.Repeat("a", 512)+`"}`)),
+			contentType: chunkcodec.CompressedEnvelopeContentType(),
+			limit:       128,
+			wantStatus:  http.StatusRequestEntityTooLarge,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			srv := New(&fakeStore{}, fakeAuth{}, 0, WithMaxPushBodyBytes(tt.limit))
+			rec := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodPost, "/sync/push", bytes.NewReader(tt.body))
+			req.Header.Set("Content-Type", tt.contentType)
+			srv.Handler().ServeHTTP(rec, req)
+			if rec.Code != tt.wantStatus {
+				t.Fatalf("status = %d, want %d body=%q", rec.Code, tt.wantStatus, rec.Body.String())
+			}
+		})
+	}
+}
+
+func TestHandlerCompressedPushRejectsCompressedWireBodyOverLimit(t *testing.T) {
+	const wireLimit = int64(128)
+	const lowCompressibilityAlphabet = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+
+	fixtureData := make([]byte, 384)
+	state := uint32(1)
+	for i := range fixtureData {
+		state = state*1664525 + 1013904223
+		fixtureData[i] = lowCompressibilityAlphabet[(state>>24)%uint32(len(lowCompressibilityAlphabet))]
+	}
+	wireBody := mustEncodeCompressedEnvelope(t, []byte(`{"project":"proj-a","data":"`+string(fixtureData)+`"}`))
+	if int64(len(wireBody)) <= wireLimit {
+		t.Fatalf("compressed wire fixture = %d bytes, must exceed configured wire limit %d", len(wireBody), wireLimit)
+	}
+
+	srv := New(&fakeStore{}, fakeAuth{}, 0, WithMaxPushBodyBytes(wireLimit))
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/sync/push", bytes.NewReader(wireBody))
+	req.Header.Set("Content-Type", chunkcodec.CompressedEnvelopeContentType())
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("status = %d, want %d body=%q", rec.Code, http.StatusRequestEntityTooLarge, rec.Body.String())
+	}
+}
+
+func mustEncodeCompressedEnvelope(t *testing.T, payload []byte) []byte {
+	t.Helper()
+	encoded, err := chunkcodec.EncodeCompressedEnvelope(payload)
+	if err != nil {
+		t.Fatalf("EncodeCompressedEnvelope: %v", err)
+	}
+	return encoded
 }
 
 func TestHandlerReturnsUnauthorizedWhenAuthFails(t *testing.T) {
@@ -772,6 +1021,9 @@ func TestHandlerProjectScopeForbiddenReturnsPolicyClassPayload(t *testing.T) {
 	if payload.ErrorCode != "policy_forbidden" {
 		t.Fatalf("expected policy_forbidden error code, got %q", payload.ErrorCode)
 	}
+	if payload.Error != `forbidden: project "proj-a" is not allowed` {
+		t.Fatalf("expected denied project in error message, got %q", payload.Error)
+	}
 }
 
 func TestHandlerPushRejectsOversizedPayload(t *testing.T) {
@@ -807,8 +1059,15 @@ func TestHandlerEnforcesProjectAllowlistWithoutBearerAuth(t *testing.T) {
 	if rec.Code != http.StatusForbidden {
 		t.Fatalf("expected 403 with auth disabled but allowlist enforced, got %d body=%q", rec.Code, rec.Body.String())
 	}
-	if strings.Contains(rec.Body.String(), "proj-a") || strings.Contains(rec.Body.String(), "proj-b") {
-		t.Fatalf("forbidden response must not leak allowlist details, got body=%q", rec.Body.String())
+	payload := decodeActionableError(t, rec)
+	if payload.ErrorClass != "policy" || payload.ErrorCode != "policy_forbidden" {
+		t.Fatalf("expected policy_forbidden response, got class=%q code=%q", payload.ErrorClass, payload.ErrorCode)
+	}
+	if payload.Error != `forbidden: project "proj-a" is not allowed` {
+		t.Fatalf("expected denied project in error message, got %q", payload.Error)
+	}
+	if strings.Contains(rec.Body.String(), "proj-b") || strings.Contains(rec.Body.String(), "allowed:") || strings.Contains(rec.Body.String(), "for this token") {
+		t.Fatalf("forbidden response must not leak allowlist details or authorization internals, got body=%q", rec.Body.String())
 	}
 }
 
@@ -1059,6 +1318,11 @@ func TestHandlerPushRejectsMutationUpsertsMissingRequiredFields(t *testing.T) {
 			wantErr: "session payload directory is required for upsert",
 		},
 		{
+			name:    "session upsert blank directory",
+			payload: `{"mutations":[{"entity":"session","entity_key":"s-1","op":"upsert","payload":"{\"id\":\"s-1\",\"directory\":\"   \"}"}]}`,
+			wantErr: "session payload directory is required for upsert",
+		},
+		{
 			name:    "observation upsert missing title",
 			payload: `{"mutations":[{"entity":"observation","entity_key":"obs-1","op":"upsert","payload":"{\"sync_id\":\"obs-1\",\"session_id\":\"s-1\",\"type\":\"decision\",\"content\":\"c\",\"scope\":\"project\"}"}]}`,
 			wantErr: "observation payload title is required for upsert",
@@ -1097,6 +1361,11 @@ func TestHandlerPushRejectsDirectChunkArraysMissingRequiredFields(t *testing.T) 
 		{
 			name:    "session missing directory",
 			payload: `{"sessions":[{"id":"s-1"}]}`,
+			wantErr: "sessions[0].directory is required",
+		},
+		{
+			name:    "session blank directory",
+			payload: `{"sessions":[{"id":"s-1","directory":"   "}]}`,
 			wantErr: "sessions[0].directory is required",
 		},
 		{
@@ -1494,6 +1763,105 @@ func TestAuditLogE2E_MutationPushPausedThenListRendered(t *testing.T) {
 	}
 	if len(rows) > 0 && rows[0].Contributor != "alice" {
 		t.Errorf("expected alice in listed audit row, got %q", rows[0].Contributor)
+	}
+}
+
+// TestValidateLoginTokenAdminComparisonGuard is a correctness guard for the
+// constant-time admin token comparison inside validateLoginToken (cloudserver.go:160).
+// A correct admin token must be accepted and a wrong one rejected, preserving
+// behavior after the timing-safe hmac.Equal replacement (security issue #350).
+func TestValidateLoginTokenAdminComparisonGuard(t *testing.T) {
+	authSvc, err := cloudauth.NewService(&cloudstore.CloudStore{}, strings.Repeat("x", 32))
+	if err != nil {
+		t.Fatalf("new auth service: %v", err)
+	}
+	authSvc.SetBearerToken("sync-token")
+	authSvc.SetDashboardSessionTokens([]string{"admin-token"})
+	srv := New(&fakeStore{}, authSvc, 0, WithDashboardAdminToken("admin-token"))
+
+	// Correct admin token must authenticate and redirect to dashboard.
+	goodLogin := httptest.NewRecorder()
+	goodReq := httptest.NewRequest(http.MethodPost, "/dashboard/login", strings.NewReader("token=admin-token"))
+	goodReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	srv.Handler().ServeHTTP(goodLogin, goodReq)
+	if goodLogin.Code != http.StatusSeeOther {
+		t.Fatalf("correct admin token must authenticate, got %d body=%q", goodLogin.Code, goodLogin.Body.String())
+	}
+
+	// Wrong token must be rejected (re-render login form).
+	badLogin := httptest.NewRecorder()
+	badReq := httptest.NewRequest(http.MethodPost, "/dashboard/login", strings.NewReader("token=wrong-token"))
+	badReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	srv.Handler().ServeHTTP(badLogin, badReq)
+	if badLogin.Code == http.StatusSeeOther {
+		t.Fatalf("wrong admin token must be rejected, got %d", badLogin.Code)
+	}
+	for _, cookie := range badLogin.Result().Cookies() {
+		if cookie.Name == dashboardSessionCookieName {
+			t.Fatal("wrong admin token must not set session cookie")
+		}
+	}
+}
+
+// TestIsDashboardAdminComparisonGuard is a correctness guard for the
+// constant-time admin token comparison inside isDashboardAdmin (cloudserver.go:320).
+// A valid admin session cookie must grant admin access and a wrong one must not,
+// preserving behavior after the timing-safe hmac.Equal replacement (security issue #350).
+func TestIsDashboardAdminComparisonGuard(t *testing.T) {
+	authSvc, err := cloudauth.NewService(&cloudstore.CloudStore{}, strings.Repeat("x", 32))
+	if err != nil {
+		t.Fatalf("new auth service: %v", err)
+	}
+	authSvc.SetBearerToken("sync-token")
+	authSvc.SetDashboardSessionTokens([]string{"admin-token"})
+	srv := New(&fakeStore{}, authSvc, 0, WithDashboardAdminToken("admin-token"))
+
+	// Establish a valid admin session cookie via login.
+	loginRec := httptest.NewRecorder()
+	loginReq := httptest.NewRequest(http.MethodPost, "/dashboard/login", strings.NewReader("token=admin-token"))
+	loginReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	srv.Handler().ServeHTTP(loginRec, loginReq)
+	if loginRec.Code != http.StatusSeeOther {
+		t.Fatalf("setup: expected admin login to succeed, got %d body=%q", loginRec.Code, loginRec.Body.String())
+	}
+	adminCookies := loginRec.Result().Cookies()
+
+	// Admin session must grant access to /dashboard/admin.
+	adminRec := httptest.NewRecorder()
+	adminReq := httptest.NewRequest(http.MethodGet, "/dashboard/admin", nil)
+	for _, c := range adminCookies {
+		adminReq.AddCookie(c)
+	}
+	srv.Handler().ServeHTTP(adminRec, adminReq)
+	if adminRec.Code != http.StatusOK {
+		t.Fatalf("valid admin session must access /dashboard/admin, got %d body=%q", adminRec.Code, adminRec.Body.String())
+	}
+
+	// Non-admin session (sync-token login) must not access /dashboard/admin.
+	authSvc2, err := cloudauth.NewService(&cloudstore.CloudStore{}, strings.Repeat("x", 32))
+	if err != nil {
+		t.Fatalf("new auth service 2: %v", err)
+	}
+	authSvc2.SetBearerToken("sync-token")
+	authSvc2.SetDashboardSessionTokens([]string{"admin-token"})
+	srv2 := New(&fakeStore{}, authSvc2, 0, WithDashboardAdminToken("admin-token"))
+
+	syncLoginRec := httptest.NewRecorder()
+	syncLoginReq := httptest.NewRequest(http.MethodPost, "/dashboard/login", strings.NewReader("token=sync-token"))
+	syncLoginReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	srv2.Handler().ServeHTTP(syncLoginRec, syncLoginReq)
+	if syncLoginRec.Code != http.StatusSeeOther {
+		t.Fatalf("setup: sync-token login must succeed, got %d body=%q", syncLoginRec.Code, syncLoginRec.Body.String())
+	}
+
+	nonAdminRec := httptest.NewRecorder()
+	nonAdminReq := httptest.NewRequest(http.MethodGet, "/dashboard/admin", nil)
+	for _, c := range syncLoginRec.Result().Cookies() {
+		nonAdminReq.AddCookie(c)
+	}
+	srv2.Handler().ServeHTTP(nonAdminRec, nonAdminReq)
+	if nonAdminRec.Code == http.StatusOK {
+		t.Fatalf("non-admin session must not access /dashboard/admin, got %d", nonAdminRec.Code)
 	}
 }
 

@@ -27,20 +27,22 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/Gentleman-Programming/engram/internal/cloud/autosync"
-	"github.com/Gentleman-Programming/engram/internal/cloud/constants"
-	"github.com/Gentleman-Programming/engram/internal/cloud/remote"
-	"github.com/Gentleman-Programming/engram/internal/cloud/syncguidance"
-	"github.com/Gentleman-Programming/engram/internal/diagnostic"
-	"github.com/Gentleman-Programming/engram/internal/mcp"
-	"github.com/Gentleman-Programming/engram/internal/obsidian"
-	"github.com/Gentleman-Programming/engram/internal/project"
-	"github.com/Gentleman-Programming/engram/internal/server"
-	"github.com/Gentleman-Programming/engram/internal/setup"
-	"github.com/Gentleman-Programming/engram/internal/store"
-	engramsync "github.com/Gentleman-Programming/engram/internal/sync"
-	"github.com/Gentleman-Programming/engram/internal/tui"
-	versioncheck "github.com/Gentleman-Programming/engram/internal/version"
+	"github.com/Gentleman-Programming/engram/v2/internal/cloud/autosync"
+	"github.com/Gentleman-Programming/engram/v2/internal/cloud/constants"
+	"github.com/Gentleman-Programming/engram/v2/internal/cloud/remote"
+	"github.com/Gentleman-Programming/engram/v2/internal/cloud/syncguidance"
+	"github.com/Gentleman-Programming/engram/v2/internal/cloudconfig"
+	"github.com/Gentleman-Programming/engram/v2/internal/diagnostic"
+	"github.com/Gentleman-Programming/engram/v2/internal/mcp"
+	"github.com/Gentleman-Programming/engram/v2/internal/obsidian"
+	"github.com/Gentleman-Programming/engram/v2/internal/project"
+	"github.com/Gentleman-Programming/engram/v2/internal/server"
+	"github.com/Gentleman-Programming/engram/v2/internal/setup"
+	"github.com/Gentleman-Programming/engram/v2/internal/store"
+	engramsync "github.com/Gentleman-Programming/engram/v2/internal/sync"
+	"github.com/Gentleman-Programming/engram/v2/internal/timeutil"
+	"github.com/Gentleman-Programming/engram/v2/internal/tui"
+	versioncheck "github.com/Gentleman-Programming/engram/v2/internal/version"
 
 	tea "github.com/charmbracelet/bubbletea"
 	mcpserver "github.com/mark3labs/mcp-go/server"
@@ -60,9 +62,10 @@ func init() {
 }
 
 var (
-	storeNew      = store.New
-	newHTTPServer = server.New
-	startHTTP     = (*server.Server).Start
+	storeNew           = store.New
+	storeDefaultConfig = store.DefaultConfig
+	newHTTPServer      = server.New
+	startHTTP          = (*server.Server).Start
 
 	newMCPServer           = mcp.NewServer
 	newMCPServerWithTools  = mcp.NewServerWithTools
@@ -72,28 +75,42 @@ var (
 
 	// detectProject is injectable for testing; wraps project.DetectProject.
 	detectProject = project.DetectProject
+	// detectProjectFull is injectable for commands that require unambiguous identity.
+	detectProjectFull = project.DetectProjectFull
 
 	newTUIModel   = func(s *store.Store) tui.Model { return tui.New(s, version) }
 	newTeaProgram = tea.NewProgram
 	runTeaProgram = (*tea.Program).Run
 
-	checkForUpdates = versioncheck.CheckLatest
+	checkForUpdates         = versioncheck.CheckLatest
+	migrateOrphanedDatabase = migrateOrphanedDB
 
-	setupSupportedAgents        = setup.SupportedAgents
-	setupInstallAgent           = setup.Install
-	setupAddClaudeCodeAllowlist = setup.AddClaudeCodeAllowlist
-	scanInputLine               = fmt.Scanln
+	setupSupportedAgents         = setup.SupportedAgents
+	setupInstallAgent            = setup.Install
+	setupAddClaudeCodeAllowlist  = setup.AddClaudeCodeAllowlist
+	setupEnsureClaudeCodeUserMCP = setup.EnsureClaudeCodeUserMCP
+	setupVerifyClaudeCodeSlim    = setup.VerifyClaudeCodeSlimCapability
+	scanInputLine                = fmt.Scanln
 
 	storeSearch = func(s *store.Store, query string, opts store.SearchOptions) ([]store.SearchResult, error) {
 		return s.Search(query, opts)
 	}
-	storeAddObservation = func(s *store.Store, p store.AddObservationParams) (int64, error) { return s.AddObservation(p) }
-	storeTimeline       = func(s *store.Store, observationID int64, before, after int) (*store.TimelineResult, error) {
+	storeAddObservation    = func(s *store.Store, p store.AddObservationParams) (int64, error) { return s.AddObservation(p) }
+	storeDeleteObservation = func(s *store.Store, id int64, hard bool) error { return s.DeleteObservation(id, hard) }
+	storeDeleteSession     = func(s *store.Store, id string) error { return s.DeleteSession(id) }
+	storeDeletePrompt      = func(s *store.Store, id int64) error { return s.DeletePrompt(id) }
+	storeDeleteProject     = func(s *store.Store, name string, hard bool) (*store.DeleteProjectResult, error) {
+		return s.DeleteProject(name, hard)
+	}
+	storePruneProject = func(s *store.Store, name string) (*store.PruneResult, error) { return s.PruneProject(name) }
+	storeTimeline     = func(s *store.Store, observationID int64, before, after int) (*store.TimelineResult, error) {
 		return s.Timeline(observationID, before, after)
 	}
 	storeFormatContext = func(s *store.Store, project, scope string) (string, error) { return s.FormatContext(project, scope) }
 	storeStats         = func(s *store.Store) (*store.Stats, error) { return s.Stats() }
+	storeStatsProject  = func(s *store.Store, project string) (*store.Stats, error) { return s.StatsProject(project) }
 	storeExport        = func(s *store.Store) (*store.ExportData, error) { return s.Export() }
+	storeExportProject = func(s *store.Store, project string) (*store.ExportData, error) { return s.ExportProject(project) }
 	jsonMarshalIndent  = json.MarshalIndent
 	runDiagnostics     = func(ctx context.Context, s *store.Store, project, check string) (diagnostic.Report, error) {
 		runner := diagnostic.NewRunner()
@@ -107,7 +124,10 @@ var (
 	syncStatus = func(sy *engramsync.Syncer) (localChunks int, remoteChunks int, pendingImport int, err error) {
 		return sy.Status()
 	}
-	syncImport = func(sy *engramsync.Syncer) (*engramsync.ImportResult, error) { return sy.Import() }
+	syncImport             = func(sy *engramsync.Syncer) (*engramsync.ImportResult, error) { return sy.Import() }
+	syncImportWithProgress = func(sy *engramsync.Syncer, report func(engramsync.ImportProgress)) (*engramsync.ImportResult, error) {
+		return sy.ImportWithProgress(report)
+	}
 	syncExport = func(sy *engramsync.Syncer, createdBy, project string) (*engramsync.SyncResult, error) {
 		return sy.Export(createdBy, project)
 	}
@@ -125,6 +145,9 @@ var (
 
 	exitFunc = os.Exit
 
+	notifySignals = signal.Notify
+	stopSignals   = signal.Stop
+
 	stdinScanner = func() *bufio.Scanner { return bufio.NewScanner(os.Stdin) }
 	userHomeDir  = os.UserHomeDir
 
@@ -138,6 +161,59 @@ var (
 	// llm.NewRunner; tests substitute a fake to avoid real CLI invocations.
 	agentRunnerFactory = defaultAgentRunnerFactory
 )
+
+// resolveCLIProject adapts the shared resolver for project-scoped CLI reads.
+// Explicit and process-level values must already exist; cwd detection remains
+// valid before a repository has written its first memory.
+func resolveCLIProject(s *store.Store, explicit string, requireKnownOverrides bool) (string, error) {
+	return resolveCLIProjectWithDetector(s, explicit, requireKnownOverrides, detectProjectFull)
+}
+
+func resolveCLIProjectScope(s *store.Store, explicit string, all, requireKnownOverrides bool) (string, error) {
+	if all {
+		if strings.TrimSpace(explicit) != "" {
+			return "", fmt.Errorf("--all and --project cannot be used together")
+		}
+		resolved, err := project.Resolve(project.ResolutionOptions{Mode: project.ResolutionAll})
+		return resolved.Project, err
+	}
+	return resolveCLIProject(s, explicit, requireKnownOverrides)
+}
+
+func requiredProjectValue(args []string, index int) (string, error) {
+	if index+1 >= len(args) {
+		return "", fmt.Errorf("--project requires a non-empty value")
+	}
+	value := strings.TrimSpace(args[index+1])
+	if value == "" || strings.HasPrefix(value, "-") {
+		return "", fmt.Errorf("--project requires a non-empty value")
+	}
+	return value, nil
+}
+
+func resolveCLIProjectWithDetector(s *store.Store, explicit string, requireKnownOverrides bool, detect func(string) project.DetectionResult) (string, error) {
+	cwd, err := os.Getwd()
+	if err != nil {
+		return "", err
+	}
+	result, err := project.Resolve(project.ResolutionOptions{
+		Mode:                 project.ResolutionCurrent,
+		Explicit:             explicit,
+		Directory:            cwd,
+		Detect:               detect,
+		ProjectExists:        s.ProjectExists,
+		RequireKnownExplicit: requireKnownOverrides && strings.TrimSpace(explicit) != "",
+		RequireKnownProcess:  requireKnownOverrides,
+	})
+	if err != nil {
+		return "", err
+	}
+	return result.Project, nil
+}
+
+func detectProjectForSync(dir string) project.DetectionResult {
+	return detectProjectFull(dir)
+}
 
 type cloudSyncStatus struct {
 	Phase               string
@@ -225,6 +301,7 @@ func (a *mutationTransportAdapter) PullMutations(sinceSeq int64, limit int) (*au
 	for i, m := range resp.Mutations {
 		mutations[i] = autosync.PulledMutation{
 			Seq:        m.Seq,
+			Project:    m.Project,
 			Entity:     m.Entity,
 			EntityKey:  m.EntityKey,
 			Op:         m.Op,
@@ -346,7 +423,7 @@ func (p storeSyncStatusProvider) cloudSyncEnabled(project string) (bool, string,
 	if cc == nil || strings.TrimSpace(cc.ServerURL) == "" {
 		return false, "cloud_not_configured", "cloud sync is not configured"
 	}
-	if _, err := validateCloudServerURL(cc.ServerURL); err != nil {
+	if _, err := cloudconfig.ValidateServerURL(cc.ServerURL); err != nil {
 		return false, "cloud_config_error", fmt.Sprintf("cloud config error: invalid cloud runtime server URL: %v", err)
 	}
 	if strings.TrimSpace(project) == "" {
@@ -364,8 +441,8 @@ func (p storeSyncStatusProvider) cloudSyncEnabled(project string) (bool, string,
 
 func syncStatusFromState(state *store.SyncState) server.SyncStatus {
 	var lastSyncAt *time.Time
-	if state != nil && state.Lifecycle == store.SyncLifecycleHealthy {
-		lastSyncAt = parseSyncStateTimestamp(state.UpdatedAt)
+	if state != nil {
+		lastSyncAt = parseSyncStateTimestamp(derefString(state.LastSuccessAt))
 	}
 	return server.SyncStatus{
 		Phase:               state.Lifecycle,
@@ -437,27 +514,17 @@ func envBool(key string) bool {
 	return v == "1" || v == "true" || v == "yes" || v == "on"
 }
 
-func resolveCloudRuntimeConfig(cfg store.Config) (*cloudConfig, error) {
-	cc, err := loadCloudConfig(cfg)
+func resolveCloudRuntimeConfig(cfg store.Config) (*cloudconfig.Config, error) {
+	cc, err := cloudconfig.Load(cfg.DataDir)
 	if err != nil {
 		return nil, fmt.Errorf("read cloud config: %w", err)
 	}
-	if cc == nil {
-		cc = &cloudConfig{}
-	}
-	// Legacy persisted tokens in cloud.json are intentionally ignored at runtime.
-	// Runtime auth must come from ENGRAM_CLOUD_TOKEN.
-	cc.Token = ""
-	if v := strings.TrimSpace(os.Getenv("ENGRAM_CLOUD_SERVER")); v != "" {
-		cc.ServerURL = v
-	}
-	if v := strings.TrimSpace(os.Getenv("ENGRAM_CLOUD_TOKEN")); v != "" {
-		cc.Token = v
-	}
+	cc = cloudconfig.ApplyServerOverride(cc)
+	cc.Token, _ = cloudconfig.EffectiveToken(cfg.DataDir)
 	return cc, nil
 }
 
-func preflightCloudSync(s *store.Store, cfg store.Config, project string, mutateState bool) (*cloudConfig, error) {
+func preflightCloudSync(s *store.Store, cfg store.Config, project string, mutateState bool) (*cloudconfig.Config, error) {
 	project = strings.TrimSpace(project)
 	if project != "" {
 		project, _ = store.NormalizeProject(project)
@@ -476,7 +543,7 @@ func preflightCloudSync(s *store.Store, cfg store.Config, project string, mutate
 		}
 		return nil, fmt.Errorf("cloud sync %s: %s", constants.ReasonCloudConfigError, message)
 	}
-	if _, err := validateCloudServerURL(cc.ServerURL); err != nil {
+	if _, err := cloudconfig.ValidateServerURL(cc.ServerURL); err != nil {
 		message := fmt.Sprintf("invalid cloud runtime server URL: %v", err)
 		if mutateState {
 			_ = s.MarkSyncBlocked(targetKey, constants.ReasonCloudConfigError, message)
@@ -585,6 +652,14 @@ func main() {
 		printUsage()
 		exitFunc(1)
 	}
+	// Self-tests must run before update checks, configuration resolution, orphan
+	// migration, and autosync setup so released binaries cannot touch user data.
+	if strings.EqualFold(strings.TrimSpace(os.Args[1]), "test") {
+		if code := cmdTest(os.Args[2:]); code != testExitSuccess {
+			exitFunc(code)
+		}
+		return
+	}
 
 	if shouldCheckForUpdates(os.Args[1:]) {
 		printUpdateCheckResult(checkForUpdates(version))
@@ -593,7 +668,7 @@ func main() {
 		return
 	}
 
-	cfg, cfgErr := store.DefaultConfig()
+	cfg, cfgErr := storeDefaultConfig()
 	if cfgErr != nil {
 		// Fallback: try to resolve home directory from environment variables
 		// that os.UserHomeDir() might have missed (e.g. MCP subprocesses on
@@ -611,9 +686,19 @@ func main() {
 		cfg.DataDir = dir
 	}
 
+	if os.Args[1] == "instance-id" {
+		id, err := store.EnsureInstanceID(cfg.DataDir)
+		if err != nil {
+			fatal(err)
+			return
+		}
+		fmt.Println(id)
+		return
+	}
+
 	// Migrate orphaned databases that ended up in wrong locations
 	// (e.g. drive root on Windows due to previous bug).
-	migrateOrphanedDB(cfg.DataDir)
+	migrateOrphanedDatabase(cfg.DataDir)
 
 	switch os.Args[1] {
 	case "serve":
@@ -626,6 +711,8 @@ func main() {
 		cmdSearch(cfg)
 	case "save":
 		cmdSave(cfg)
+	case "delete":
+		cmdDelete(cfg)
 	case "timeline":
 		cmdTimeline(cfg)
 	case "conflicts":
@@ -649,7 +736,9 @@ func main() {
 	case "projects":
 		cmdProjects(cfg)
 	case "setup":
-		cmdSetup()
+		cmdSetup(cfg)
+	case "protocol-mode":
+		cmdProtocolMode(cfg)
 	case "version", "--version", "-v":
 		fmt.Printf("engram %s\n", version)
 	case "help", "--help", "-h":
@@ -667,7 +756,7 @@ func shouldCheckForUpdates(args []string) bool {
 	}
 	command := strings.ToLower(strings.TrimSpace(args[0]))
 	switch command {
-	case "mcp", "serve":
+	case "mcp", "serve", "protocol-mode", "tui", "version", "--version", "-v", "help", "--help", "-h", "init":
 		return false
 	case "cloud":
 		return len(args) < 2 || strings.ToLower(strings.TrimSpace(args[1])) != "serve"
@@ -694,6 +783,9 @@ func handleConfigFreeCommand(args []string) bool {
 				return true
 			}
 		}
+	case "init":
+		cmdInit()
+		return true
 	}
 	return false
 }
@@ -708,17 +800,10 @@ func printUpdateCheckResult(result versioncheck.CheckResult) {
 // ─── Commands ────────────────────────────────────────────────────────────────
 
 func cmdServe(cfg store.Config) {
-	port := 7437 // "ENGR" on phone keypad vibes
-	if p := os.Getenv("ENGRAM_PORT"); p != "" {
-		if n, err := strconv.Atoi(p); err == nil {
-			port = n
-		}
-	}
-	// Allow: engram serve 8080
-	if len(os.Args) > 2 {
-		if n, err := strconv.Atoi(os.Args[2]); err == nil {
-			port = n
-		}
+	options, err := resolveServeOptions(os.Args[2:])
+	if err != nil {
+		fatal(err)
+		return
 	}
 
 	s, err := storeNew(cfg)
@@ -727,7 +812,9 @@ func cmdServe(cfg store.Config) {
 	}
 	defer s.Close()
 
-	srv := newHTTPServer(s, port)
+	srv := newHTTPServer(s, options.port)
+	srv.SetSocketPath(options.socketPath)
+	srv.SetVersion(version)
 
 	// Wire the semantic runner factory and prompt builder for POST /conflicts/scan.
 	// Both live in cmd/engram so internal/server avoids a direct dependency on internal/llm.
@@ -754,15 +841,23 @@ func cmdServe(cfg store.Config) {
 
 	// Graceful shutdown on SIGINT/SIGTERM.
 	sigCh := make(chan os.Signal, 1)
-	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+	notifySignals(sigCh, syscall.SIGINT, syscall.SIGTERM)
+	defer stopSignals(sigCh)
+	done := make(chan struct{})
+	defer close(done)
 	go func() {
-		<-sigCh
-		log.Println("[engram] shutting down...")
-		cancel()
-		if mgrStop != nil {
-			mgrStop() // BW7: wait for Manager to release lease before exiting
+		select {
+		case <-sigCh:
+			log.Println("[engram] shutting down...")
+			cancel()
+			if mgrStop != nil {
+				mgrStop()
+			}
+			if err := srv.Close(); err != nil {
+				log.Printf("[engram] close server: %v", err)
+			}
+		case <-done:
 		}
-		exitFunc(0)
 	}()
 
 	if err := startHTTP(srv); err != nil {
@@ -770,9 +865,54 @@ func cmdServe(cfg store.Config) {
 	}
 }
 
+type serveOptions struct {
+	port       int
+	socketPath string
+}
+
+func resolveServeOptions(args []string) (serveOptions, error) {
+	options := serveOptions{port: 7437, socketPath: strings.TrimSpace(os.Getenv("ENGRAM_SOCKET"))}
+	portExplicit := false
+	if p := strings.TrimSpace(os.Getenv("ENGRAM_PORT")); p != "" {
+		if n, err := strconv.ParseUint(p, 10, 16); err == nil && n > 0 {
+			options.port = int(n)
+			portExplicit = true
+		}
+	}
+
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		switch {
+		case arg == "--socket":
+			if i+1 >= len(args) || strings.TrimSpace(args[i+1]) == "" {
+				return serveOptions{}, fmt.Errorf("--socket requires a path")
+			}
+			i++
+			options.socketPath = strings.TrimSpace(args[i])
+		case strings.HasPrefix(arg, "--socket="):
+			options.socketPath = strings.TrimSpace(strings.TrimPrefix(arg, "--socket="))
+			if options.socketPath == "" {
+				return serveOptions{}, fmt.Errorf("--socket requires a path")
+			}
+		default:
+			if n, err := strconv.Atoi(arg); err == nil {
+				options.port = n
+				portExplicit = true
+			} else {
+				return serveOptions{}, fmt.Errorf("unknown serve argument: %s", arg)
+			}
+		}
+	}
+
+	if options.socketPath != "" && portExplicit {
+		return serveOptions{}, fmt.Errorf("socket transport cannot be combined with an explicit TCP port")
+	}
+	return options, nil
+}
+
 func resolveServeSyncStatusProject() string {
-	projectName := strings.TrimSpace(os.Getenv("ENGRAM_PROJECT"))
-	if projectName == "" {
+	projectName, ok := project.ProcessOverride("")
+	if !ok {
 		if cwd, err := os.Getwd(); err == nil {
 			projectName = detectProject(cwd)
 		}
@@ -802,14 +942,17 @@ func tryStartAutosync(ctx context.Context, s *store.Store, cfg store.Config) (au
 	token := strings.TrimSpace(cc.Token)
 	serverURL := strings.TrimSpace(cc.ServerURL)
 
-	// REQ-211: token required.
+	// REQ-211: token required. The token is resolved from cloud.json first and
+	// overridden by ENGRAM_CLOUD_TOKEN when set, so both sources are tried.
+	// On Windows (Task Scheduler), the env var is often absent — the file path
+	// is the expected source (issue #421).
 	if token == "" {
-		log.Printf("[autosync] ERROR: ENGRAM_CLOUD_TOKEN is required when ENGRAM_CLOUD_AUTOSYNC=1; autosync disabled")
+		log.Printf("[autosync] ERROR: cloud token is not configured (set ENGRAM_CLOUD_TOKEN or store token in cloud.json via `engram cloud config`); autosync disabled")
 		return nil, nil
 	}
-	// REQ-211: server URL required.
+	// REQ-211: server URL required. Resolved from cloud.json or ENGRAM_CLOUD_SERVER.
 	if serverURL == "" {
-		log.Printf("[autosync] ERROR: ENGRAM_CLOUD_SERVER is required when ENGRAM_CLOUD_AUTOSYNC=1; autosync disabled")
+		log.Printf("[autosync] ERROR: cloud server URL is not configured (set ENGRAM_CLOUD_SERVER or run `engram cloud config --server <url>`); autosync disabled")
 		return nil, nil
 	}
 
@@ -831,7 +974,9 @@ func tryStartAutosync(ctx context.Context, s *store.Store, cfg store.Config) (au
 
 func cmdMCP(cfg store.Config) {
 	toolsFilter := ""
-	projectOverride := strings.TrimSpace(os.Getenv("ENGRAM_PROJECT"))
+	// The --project flag below is the explicit process argument of the shared
+	// override rule; project.ProcessOverride supplies the ENGRAM_PROJECT step.
+	projectOverride, _ := project.ProcessOverride("")
 	for i := 2; i < len(os.Args); i++ {
 		if strings.HasPrefix(os.Args[i], "--tools=") {
 			toolsFilter = strings.TrimPrefix(os.Args[i], "--tools=")
@@ -905,13 +1050,14 @@ func cmdTUI(cfg store.Config) {
 
 func cmdSearch(cfg store.Config) {
 	if len(os.Args) < 3 {
-		fmt.Fprintln(os.Stderr, "usage: engram search <query> [--type TYPE] [--project PROJECT] [--scope SCOPE] [--limit N]")
+		fmt.Fprintln(os.Stderr, "usage: engram search <query> [--type TYPE] [--project PROJECT|--all] [--scope SCOPE] [--limit N] [--match all|any]")
 		exitFunc(1)
 	}
 
 	// Collect the query (everything that's not a flag)
 	var queryParts []string
 	opts := store.SearchOptions{Limit: 10}
+	allProjects := false
 
 	for i := 2; i < len(os.Args); i++ {
 		switch os.Args[i] {
@@ -925,6 +1071,8 @@ func cmdSearch(cfg store.Config) {
 				opts.Project = os.Args[i+1]
 				i++
 			}
+		case "--all":
+			allProjects = true
 		case "--limit":
 			if i+1 < len(os.Args) {
 				if n, err := strconv.Atoi(os.Args[i+1]); err == nil {
@@ -935,6 +1083,11 @@ func cmdSearch(cfg store.Config) {
 		case "--scope":
 			if i+1 < len(os.Args) {
 				opts.Scope = os.Args[i+1]
+				i++
+			}
+		case "--match":
+			if i+1 < len(os.Args) {
+				opts.MatchMode = os.Args[i+1]
 				i++
 			}
 		default:
@@ -954,6 +1107,12 @@ func cmdSearch(cfg store.Config) {
 		return
 	}
 	defer s.Close()
+	resolved, resolveErr := resolveCLIProjectScope(s, opts.Project, allProjects, true)
+	if resolveErr != nil {
+		fatal(resolveErr)
+		return
+	}
+	opts.Project = resolved
 
 	results, err := storeSearch(s, query, opts)
 	if err != nil {
@@ -975,7 +1134,7 @@ func cmdSearch(cfg store.Config) {
 		fmt.Printf("[%d] #%d (%s) — %s\n    %s\n    %s%s | scope: %s\n\n",
 			i+1, r.ID, r.Type, r.Title,
 			truncate(r.Content, 300),
-			r.CreatedAt, project, r.Scope)
+			timeutil.FormatLocal(r.CreatedAt), project, r.Scope)
 	}
 }
 
@@ -988,7 +1147,7 @@ func cmdSave(cfg store.Config) {
 	title := os.Args[2]
 	content := os.Args[3]
 	typ := "manual"
-	project := ""
+	projectName := ""
 	scope := "project"
 	topicKey := ""
 
@@ -1001,7 +1160,7 @@ func cmdSave(cfg store.Config) {
 			}
 		case "--project":
 			if i+1 < len(os.Args) {
-				project = os.Args[i+1]
+				projectName = os.Args[i+1]
 				i++
 			}
 		case "--scope":
@@ -1017,21 +1176,60 @@ func cmdSave(cfg store.Config) {
 		}
 	}
 
+	// Reject titleless saves before opening the store or creating a session
+	// (#459). The store applies the same rule as a backstop.
+	if err := store.ValidateObservationTitle(title); err != nil {
+		fatal(err)
+		return
+	}
+
+	cwd, err := os.Getwd()
+	if err != nil {
+		fatal(err)
+		return
+	}
+	// The shared resolver preserves save's legitimate creation contract for an
+	// explicit name or a newly detected cwd, while rejecting malformed overrides.
+	rawProjectName := projectName
+	resolved, resolveErr := project.Resolve(project.ResolutionOptions{
+		Mode:      project.ResolutionCurrent,
+		Explicit:  projectName,
+		Directory: cwd,
+		Detect:    detectProjectFull,
+	})
+	if resolveErr != nil || strings.TrimSpace(resolved.Project) == "" {
+		if resolveErr != nil {
+			fatal(fmt.Errorf("cannot save without an unambiguous project identity: %w; use --project <name>", resolveErr))
+		} else {
+			fatal(errors.New("cannot save without an unambiguous project identity; use --project <name>"))
+		}
+		return
+	}
+	if rawProjectName == "" {
+		if override, ok := project.ProcessOverride(""); ok {
+			rawProjectName = override
+		} else {
+			rawProjectName = resolved.Project
+		}
+	}
+	projectName = rawProjectName
+	var warning string
+	projectName, warning = store.NormalizeProject(projectName)
+	if warning != "" {
+		fmt.Fprintln(os.Stderr, warning)
+	}
+	if strings.TrimSpace(projectName) == "" {
+		fatal(errors.New("cannot save without an unambiguous project identity; use --project <name>"))
+		return
+	}
+
 	s, err := storeNew(cfg)
 	if err != nil {
 		fatal(err)
 	}
 	defer s.Close()
-
-	sessionID := "manual-save"
-	if project != "" {
-		sessionID = "manual-save-" + project
-	}
-	cwd, err := os.Getwd()
-	if err != nil {
-		fatal(err)
-	}
-	if err := s.CreateSession(sessionID, project, cwd); err != nil {
+	sessionID := "manual-save-" + projectName
+	if err := s.CreateSessionWithOwnershipMode(sessionID, projectName, cwd, store.SessionOwnershipProjectOwned); err != nil {
 		fatal(err)
 	}
 	id, err := storeAddObservation(s, store.AddObservationParams{
@@ -1039,7 +1237,7 @@ func cmdSave(cfg store.Config) {
 		Type:      typ,
 		Title:     title,
 		Content:   content,
-		Project:   project,
+		Project:   projectName,
 		Scope:     scope,
 		TopicKey:  topicKey,
 	})
@@ -1050,9 +1248,216 @@ func cmdSave(cfg store.Config) {
 	fmt.Printf("Memory saved: #%d %q (%s)\n", id, title, typ)
 }
 
+func cmdDelete(cfg store.Config) {
+	if len(os.Args) < 3 {
+		fmt.Fprintln(os.Stderr, "usage: engram delete <observation_id> [--hard]")
+		fmt.Fprintln(os.Stderr, "       engram delete session  <id>")
+		fmt.Fprintln(os.Stderr, "       engram delete prompt   <id>")
+		fmt.Fprintln(os.Stderr, "       engram delete project  <name> [--hard]")
+		exitFunc(1)
+		return
+	}
+
+	sub := os.Args[2]
+	switch sub {
+	case "session":
+		cmdDeleteSession(cfg)
+	case "prompt":
+		cmdDeletePrompt(cfg)
+	case "project":
+		cmdDeleteProject(cfg)
+	default:
+		// Backward-compat: treat the second arg as a numeric observation ID.
+		cmdDeleteObservation(cfg)
+	}
+}
+
+// parseDeleteTrailingArgs validates the tokens that follow a delete command's
+// target and reports which supported flags were present. Delete paths mutate
+// persistent data, so any token other than a documented flag must be rejected
+// before the store is opened; silently ignoring an unsupported option such as
+// --dry-run would let the deletion proceed anyway. On rejection it prints the
+// offending token(s) and the usage line to stderr, calls exitFunc(1), and
+// reports ok=false.
+func parseDeleteTrailingArgs(args []string, usage string, supported ...string) (flags map[string]bool, ok bool) {
+	flags = make(map[string]bool)
+	var unexpected []string
+	for _, arg := range args {
+		known := false
+		for _, s := range supported {
+			if arg == s {
+				known = true
+				break
+			}
+		}
+		if known {
+			flags[arg] = true
+			continue
+		}
+		unexpected = append(unexpected, fmt.Sprintf("%q", arg))
+	}
+	if len(unexpected) > 0 {
+		fmt.Fprintf(os.Stderr, "error: unexpected argument(s): %s\n", strings.Join(unexpected, " "))
+		fmt.Fprintln(os.Stderr, "usage: "+usage)
+		exitFunc(1)
+		return nil, false
+	}
+	return flags, true
+}
+
+// rejectDeleteHelpTarget rejects standard CLI help tokens before store access.
+func rejectDeleteHelpTarget(target, usage string) bool {
+	if target != "--help" && target != "-h" {
+		return false
+	}
+	fmt.Fprintln(os.Stderr, "usage: "+usage)
+	exitFunc(1)
+	return true
+}
+
+func cmdDeleteObservation(cfg store.Config) {
+	if len(os.Args) < 3 {
+		fmt.Fprintln(os.Stderr, "usage: engram delete <observation_id> [--hard]")
+		exitFunc(1)
+		return
+	}
+
+	id, err := strconv.ParseInt(os.Args[2], 10, 64)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: invalid observation id %q\n", os.Args[2])
+		exitFunc(1)
+		return
+	}
+
+	flags, ok := parseDeleteTrailingArgs(os.Args[3:], "engram delete <observation_id> [--hard]", "--hard")
+	if !ok {
+		return
+	}
+	hard := flags["--hard"]
+
+	s, err := storeNew(cfg)
+	if err != nil {
+		fatal(err)
+		return
+	}
+	defer s.Close()
+
+	if err := storeDeleteObservation(s, id, hard); err != nil {
+		fatal(err)
+		return
+	}
+
+	kind := "soft-deleted"
+	if hard {
+		kind = "hard-deleted"
+	}
+	fmt.Printf("Observation #%d %s\n", id, kind)
+}
+
+func cmdDeleteSession(cfg store.Config) {
+	if len(os.Args) < 4 {
+		fmt.Fprintln(os.Stderr, "usage: engram delete session <id>")
+		exitFunc(1)
+		return
+	}
+
+	id := os.Args[3]
+	if rejectDeleteHelpTarget(id, "engram delete session <id>") {
+		return
+	}
+
+	if _, ok := parseDeleteTrailingArgs(os.Args[4:], "engram delete session <id>"); !ok {
+		return
+	}
+
+	s, err := storeNew(cfg)
+	if err != nil {
+		fatal(err)
+		return
+	}
+	defer s.Close()
+
+	if err := storeDeleteSession(s, id); err != nil {
+		fatal(err)
+		return
+	}
+	fmt.Printf("Session %q deleted\n", id)
+}
+
+func cmdDeletePrompt(cfg store.Config) {
+	if len(os.Args) < 4 {
+		fmt.Fprintln(os.Stderr, "usage: engram delete prompt <id>")
+		exitFunc(1)
+		return
+	}
+
+	id, err := strconv.ParseInt(os.Args[3], 10, 64)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: invalid prompt id %q\n", os.Args[3])
+		exitFunc(1)
+		return
+	}
+
+	if _, ok := parseDeleteTrailingArgs(os.Args[4:], "engram delete prompt <id>"); !ok {
+		return
+	}
+
+	s, err := storeNew(cfg)
+	if err != nil {
+		fatal(err)
+		return
+	}
+	defer s.Close()
+
+	if err := storeDeletePrompt(s, id); err != nil {
+		fatal(err)
+		return
+	}
+	fmt.Printf("Prompt #%d deleted\n", id)
+}
+
+func cmdDeleteProject(cfg store.Config) {
+	if len(os.Args) < 4 {
+		fmt.Fprintln(os.Stderr, "usage: engram delete project <name> [--hard]")
+		exitFunc(1)
+		return
+	}
+
+	name := os.Args[3]
+	if rejectDeleteHelpTarget(name, "engram delete project <name> [--hard]") {
+		return
+	}
+
+	flags, ok := parseDeleteTrailingArgs(os.Args[4:], "engram delete project <name> [--hard]", "--hard")
+	if !ok {
+		return
+	}
+	hard := flags["--hard"]
+
+	s, err := storeNew(cfg)
+	if err != nil {
+		fatal(err)
+		return
+	}
+	defer s.Close()
+
+	result, err := storeDeleteProject(s, name, hard)
+	if err != nil {
+		fatal(err)
+		return
+	}
+
+	kind := "soft-deleted"
+	if hard {
+		kind = "hard-deleted"
+	}
+	fmt.Printf("Project %q %s: %d observation(s), %d prompt(s), %d session(s)\n",
+		result.Project, kind, result.ObservationsDeleted, result.PromptsDeleted, result.SessionsDeleted)
+}
+
 func cmdTimeline(cfg store.Config) {
 	if len(os.Args) < 3 {
-		fmt.Fprintln(os.Stderr, "usage: engram timeline <observation_id> [--before N] [--after N]")
+		fmt.Fprintln(os.Stderr, "usage: engram timeline <observation_id> [--before N] [--after N] [--project PROJECT|--all]")
 		exitFunc(1)
 	}
 
@@ -1063,6 +1468,8 @@ func cmdTimeline(cfg store.Config) {
 	}
 
 	before, after := 5, 5
+	projectName := ""
+	allProjects := false
 	for i := 3; i < len(os.Args); i++ {
 		switch os.Args[i] {
 		case "--before":
@@ -1079,6 +1486,16 @@ func cmdTimeline(cfg store.Config) {
 				}
 				i++
 			}
+		case "--project":
+			value, err := requiredProjectValue(os.Args, i)
+			if err != nil {
+				fatal(err)
+				return
+			}
+			projectName = value
+			i++
+		case "--all":
+			allProjects = true
 		}
 	}
 
@@ -1087,6 +1504,22 @@ func cmdTimeline(cfg store.Config) {
 		fatal(err)
 	}
 	defer s.Close()
+	resolved, resolveErr := resolveCLIProjectScope(s, projectName, allProjects, true)
+	if resolveErr != nil {
+		fatal(resolveErr)
+		return
+	}
+	if resolved != "" {
+		focus, err := s.GetObservation(obsID)
+		if err != nil {
+			fatal(err)
+			return
+		}
+		if focus.Project == nil || !strings.EqualFold(strings.TrimSpace(*focus.Project), resolved) {
+			fatal(errors.New("observation not found in resolved project"))
+			return
+		}
+	}
 
 	result, err := storeTimeline(s, obsID, before, after)
 	if err != nil {
@@ -1115,7 +1548,7 @@ func cmdTimeline(cfg store.Config) {
 	// Focus
 	fmt.Printf(">>> #%d [%s] %s <<<\n", result.Focus.ID, result.Focus.Type, result.Focus.Title)
 	fmt.Printf("    %s\n", truncate(result.Focus.Content, 500))
-	fmt.Printf("    %s\n\n", result.Focus.CreatedAt)
+	fmt.Printf("    %s\n\n", timeutil.FormatLocal(result.Focus.CreatedAt))
 
 	// After
 	if len(result.After) > 0 {
@@ -1127,21 +1560,59 @@ func cmdTimeline(cfg store.Config) {
 }
 
 func cmdContext(cfg store.Config) {
-	project := ""
+	projectName := ""
+	legacyProject := ""
 	scope := ""
+	projectFlagSeen := false
+	allProjects := false
 
 	for i := 2; i < len(os.Args); i++ {
 		switch os.Args[i] {
+		case "--project":
+			if i+1 >= len(os.Args) || strings.TrimSpace(os.Args[i+1]) == "" {
+				fatal(errors.New("context project selector requires a value"))
+				return
+			}
+			if projectFlagSeen {
+				fatal(errors.New("context project selector may only be specified once"))
+				return
+			}
+			projectName = os.Args[i+1]
+			projectFlagSeen = true
+			i++
+		case "--all":
+			if allProjects {
+				fatal(errors.New("context all-project selector may only be specified once"))
+				return
+			}
+			allProjects = true
 		case "--scope":
 			if i+1 < len(os.Args) {
 				scope = os.Args[i+1]
 				i++
 			}
 		default:
-			if project == "" {
-				project = os.Args[i]
+			if strings.HasPrefix(os.Args[i], "-") {
+				fatal(fmt.Errorf("unknown context flag: %s", os.Args[i]))
+				return
 			}
+			if legacyProject != "" {
+				fatal(errors.New("context project selector may only be specified once"))
+				return
+			}
+			legacyProject = os.Args[i]
 		}
+	}
+	if projectFlagSeen && legacyProject != "" {
+		fatal(errors.New("context project selector cannot combine legacy positional project with --project"))
+		return
+	}
+	if allProjects && (projectFlagSeen || legacyProject != "") {
+		fatal(errors.New("context all-project selector cannot be combined with a project selector"))
+		return
+	}
+	if legacyProject != "" {
+		projectName = legacyProject
 	}
 
 	s, err := storeNew(cfg)
@@ -1149,8 +1620,13 @@ func cmdContext(cfg store.Config) {
 		fatal(err)
 	}
 	defer s.Close()
+	resolved, resolveErr := resolveCLIProjectScope(s, projectName, allProjects, true)
+	if resolveErr != nil {
+		fatal(resolveErr)
+		return
+	}
 
-	ctx, err := storeFormatContext(s, project, scope)
+	ctx, err := storeFormatContext(s, resolved, scope)
 	if err != nil {
 		fatal(err)
 	}
@@ -1164,13 +1640,39 @@ func cmdContext(cfg store.Config) {
 }
 
 func cmdStats(cfg store.Config) {
+	projectName := ""
+	allProjects := false
+	for i := 2; i < len(os.Args); i++ {
+		switch os.Args[i] {
+		case "--project":
+			value, err := requiredProjectValue(os.Args, i)
+			if err != nil {
+				fatal(err)
+				return
+			}
+			projectName = value
+			i++
+		case "--all":
+			allProjects = true
+		}
+	}
 	s, err := storeNew(cfg)
 	if err != nil {
 		fatal(err)
 	}
 	defer s.Close()
 
-	stats, err := storeStats(s)
+	resolved, resolveErr := resolveCLIProjectScope(s, projectName, allProjects, true)
+	if resolveErr != nil {
+		fatal(resolveErr)
+		return
+	}
+	var stats *store.Stats
+	if resolved != "" {
+		stats, err = storeStatsProject(s, resolved)
+	} else {
+		stats, err = storeStats(s)
+	}
 	if err != nil {
 		fatal(err)
 	}
@@ -1190,8 +1692,25 @@ func cmdStats(cfg store.Config) {
 
 func cmdExport(cfg store.Config) {
 	outFile := "engram-export.json"
-	if len(os.Args) > 2 {
-		outFile = os.Args[2]
+	projectName := ""
+	allProjects := false
+	for i := 2; i < len(os.Args); i++ {
+		switch os.Args[i] {
+		case "--project":
+			value, err := requiredProjectValue(os.Args, i)
+			if err != nil {
+				fatal(err)
+				return
+			}
+			projectName = value
+			i++
+		case "--all":
+			allProjects = true
+		default:
+			if !strings.HasPrefix(os.Args[i], "-") {
+				outFile = os.Args[i]
+			}
+		}
 	}
 
 	s, err := storeNew(cfg)
@@ -1200,7 +1719,17 @@ func cmdExport(cfg store.Config) {
 	}
 	defer s.Close()
 
-	data, err := storeExport(s)
+	resolved, resolveErr := resolveCLIProjectScope(s, projectName, allProjects, true)
+	if resolveErr != nil {
+		fatal(resolveErr)
+		return
+	}
+	var data *store.ExportData
+	if resolved != "" {
+		data, err = storeExportProject(s, resolved)
+	} else {
+		data, err = storeExport(s)
+	}
 	if err != nil {
 		fatal(err)
 	}
@@ -1250,8 +1779,40 @@ func cmdImport(cfg store.Config) {
 
 	fmt.Printf("Imported from %s\n", inFile)
 	fmt.Printf("  Sessions:     %d\n", result.SessionsImported)
-	fmt.Printf("  Observations: %d\n", result.ObservationsImported)
+	fmt.Printf("  Observations: %d imported, %d updated, %d skipped stale\n", result.ObservationsImported, result.ObservationsUpdated, result.ObservationsSkippedStale)
 	fmt.Printf("  Prompts:      %d\n", result.PromptsImported)
+}
+
+const maxCloudImportProgressUpdates = 10
+
+type cloudImportProgressRenderer struct {
+	initialPending int
+	interval       int
+}
+
+func (r *cloudImportProgressRenderer) Render(progress engramsync.ImportProgress) {
+	if r.initialPending == 0 && r.interval == 0 {
+		r.initialPending = progress.PendingChunks
+		r.interval = 1
+		if r.initialPending > maxCloudImportProgressUpdates {
+			r.interval = (r.initialPending + maxCloudImportProgressUpdates - 1) / maxCloudImportProgressUpdates
+		}
+		printCloudImportProgress(progress)
+		return
+	}
+	if progress.PendingChunks == 0 {
+		printCloudImportProgress(progress)
+		return
+	}
+	completed := r.initialPending - progress.PendingChunks
+	if completed > 0 && completed%r.interval == 0 {
+		printCloudImportProgress(progress)
+	}
+}
+
+func printCloudImportProgress(progress engramsync.ImportProgress) {
+	fmt.Printf("Cloud import progress: local=%d remote=%d pending=%d progress=%d%%\n",
+		progress.LocalChunks, progress.RemoteChunks, progress.PendingChunks, progress.Percentage)
 }
 
 func cmdSync(cfg store.Config) {
@@ -1283,18 +1844,18 @@ func cmdSync(cfg store.Config) {
 			}
 		}
 	}
-
-	// Default project using git detection (so sync only exports
-	// memories for THIS project, not everything in the global DB).
-	// --all skips project filtering entirely — exports everything.
-	if !doAll && project == "" {
-		if cwd, err := os.Getwd(); err == nil {
-			project = detectProject(cwd)
-		}
+	if doAll && projectProvided {
+		fatal(fmt.Errorf("--all and --project cannot be used together"))
+		return
 	}
-	if project != "" {
-		normalizedProject, warning := store.NormalizeProject(project)
-		project = normalizedProject
+	cloudEnabled := doCloud || envBool("ENGRAM_CLOUD_SYNC")
+	if cloudEnabled && projectProvided {
+		decodedProject, warning, decodeErr := normalizeCloudCLIProjectInput(project)
+		if decodeErr != nil {
+			fatal(fmt.Errorf("cloud sync project: %w", decodeErr))
+			return
+		}
+		project = decodedProject
 		if warning != "" {
 			fmt.Fprintln(os.Stderr, warning)
 		}
@@ -1307,8 +1868,17 @@ func cmdSync(cfg store.Config) {
 		fatal(err)
 	}
 	defer s.Close()
+	// Sync is project-scoped unless --all is explicit. Route its omitted project
+	// through the same process-override-before-cwd resolver as other CLI paths.
+	if !doAll {
+		resolved, resolveErr := resolveCLIProjectWithDetector(s, project, false, detectProjectForSync)
+		if resolveErr != nil {
+			fatal(resolveErr)
+			return
+		}
+		project = resolved
+	}
 
-	cloudEnabled := doCloud || envBool("ENGRAM_CLOUD_SYNC")
 	if cloudEnabled {
 		if doAll {
 			fatal(fmt.Errorf("cloud sync requires a single explicit --project scope; --all is not supported"))
@@ -1355,7 +1925,7 @@ func cmdSync(cfg store.Config) {
 		markCloudHealthy()
 	}
 
-	sy = engramsync.NewLocal(s, syncDir)
+	sy = engramsync.NewLocalWithProject(s, syncDir, project)
 	if cloudEnabled {
 		cc, err := preflightCloudSync(s, cfg, project, !doStatus)
 		if err != nil {
@@ -1374,6 +1944,9 @@ func cmdSync(cfg store.Config) {
 	if doStatus {
 		local, remote, pending, err := syncStatus(sy)
 		if err != nil {
+			if cloudEnabled {
+				fatal(errors.New(cloudSyncFailureMessage(project, err)))
+			}
 			fatal(err)
 		}
 		if cloudEnabled {
@@ -1391,7 +1964,13 @@ func cmdSync(cfg store.Config) {
 	}
 
 	if doImport {
-		result, err := syncImport(sy)
+		var result *engramsync.ImportResult
+		if cloudEnabled {
+			renderer := &cloudImportProgressRenderer{}
+			result, err = syncImportWithProgress(sy, renderer.Render)
+		} else {
+			result, err = syncImport(sy)
+		}
 		if err != nil {
 			if cloudEnabled {
 				markCloudSyncFailure(s, cloudTargetKey, err)
@@ -1408,6 +1987,7 @@ func cmdSync(cfg store.Config) {
 			if result.ChunksSkipped > 0 {
 				fmt.Printf("  (%d chunks already imported)\n", result.ChunksSkipped)
 			}
+			printImportRelationCounts(result)
 			return
 		}
 
@@ -1422,6 +2002,7 @@ func cmdSync(cfg store.Config) {
 		if result.ChunksSkipped > 0 {
 			fmt.Printf("  Skipped:      %d (already imported)\n", result.ChunksSkipped)
 		}
+		printImportRelationCounts(result)
 		return
 	}
 
@@ -1455,7 +2036,11 @@ func cmdSync(cfg store.Config) {
 		return
 	}
 
-	fmt.Printf("Created chunk %s\n", result.ChunkID)
+	if result.ChunksExported > 1 {
+		fmt.Printf("Created %d chunks (last %s)\n", result.ChunksExported, result.ChunkID)
+	} else {
+		fmt.Printf("Created chunk %s\n", result.ChunkID)
+	}
 	fmt.Printf("  Sessions:     %d\n", result.SessionsExported)
 	fmt.Printf("  Observations: %d\n", result.ObservationsExported)
 	fmt.Printf("  Prompts:      %d\n", result.PromptsExported)
@@ -1471,6 +2056,12 @@ func cmdSync(cfg store.Config) {
 	fmt.Printf("  git add .engram/ && git commit -m \"sync engram memories\"\n")
 }
 
+func printImportRelationCounts(result *engramsync.ImportResult) {
+	fmt.Printf("  Relations replayed: %d\n", result.RelationsReplayed)
+	fmt.Printf("  Relations deferred: %d\n", result.RelationsDeferred)
+	fmt.Printf("  Relations dead:     %d\n", result.RelationsDead)
+}
+
 func printSyncUsage() {
 	fmt.Println("usage: engram sync [--import | --status] [--all] [--cloud --project PROJECT]")
 	fmt.Println("Local sync exports project-scoped chunks to .engram/ by default.")
@@ -1479,9 +2070,17 @@ func printSyncUsage() {
 
 // storeAdapter wraps *store.Store to satisfy obsidian.StoreReader.
 // The real store.Stats() returns (*store.Stats, error); the interface expects *store.Stats.
-type storeAdapter struct{ s *store.Store }
+type storeAdapter struct {
+	s       *store.Store
+	project string
+}
 
-func (a *storeAdapter) Export() (*store.ExportData, error) { return a.s.Export() }
+func (a *storeAdapter) Export() (*store.ExportData, error) {
+	if a.project != "" {
+		return a.s.ExportProject(a.project)
+	}
+	return a.s.Export()
+}
 func (a *storeAdapter) Stats() *store.Stats {
 	st, _ := a.s.Stats()
 	return st
@@ -1498,6 +2097,7 @@ func cmdObsidianExport(cfg store.Config) {
 		graphConfig string
 		watch       bool
 		interval    string
+		allProjects bool
 	)
 
 	for i := 2; i < len(os.Args); i++ {
@@ -1512,6 +2112,8 @@ func cmdObsidianExport(cfg store.Config) {
 				project = os.Args[i+1]
 				i++
 			}
+		case "--all":
+			allProjects = true
 		case "--limit":
 			if i+1 < len(os.Args) {
 				if n, err := strconv.Atoi(os.Args[i+1]); err == nil {
@@ -1615,8 +2217,16 @@ func cmdObsidianExport(cfg store.Config) {
 		fatal(err)
 	}
 	defer s.Close()
+	resolved, resolveErr := resolveCLIProjectScope(s, project, allProjects, true)
+	if resolveErr != nil {
+		fatal(resolveErr)
+		return
+	}
+	if resolved != "" {
+		exportCfg.Project = resolved
+	}
 
-	exp := newObsidianExporter(&storeAdapter{s: s}, exportCfg)
+	exp := newObsidianExporter(&storeAdapter{s: s, project: resolved}, exportCfg)
 
 	if watch {
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -1655,6 +2265,7 @@ func cmdObsidianExport(cfg store.Config) {
 		for _, e := range result.Errors {
 			fmt.Fprintf(os.Stderr, "    - %v\n", e)
 		}
+		exitFunc(1)
 	}
 }
 
@@ -1669,14 +2280,110 @@ func cmdProjects(cfg store.Config) {
 		cmdProjectsConsolidate(cfg)
 	case "prune":
 		cmdProjectsPrune(cfg)
+	case "rescue-ownership":
+		cmdProjectsRescueOwnership(cfg)
 	case "list", "":
 		cmdProjectsList(cfg)
 	default:
 		fmt.Fprintf(os.Stderr, "unknown projects subcommand: %s\n", subCmd)
-		fmt.Fprintln(os.Stderr, "usage: engram projects list")
-		fmt.Fprintln(os.Stderr, "       engram projects consolidate [--all] [--dry-run]")
-		fmt.Fprintln(os.Stderr, "       engram projects prune [--dry-run]")
+		printProjectsUsage()
 		exitFunc(1)
+	}
+}
+
+func printProjectsUsage() {
+	fmt.Fprintln(os.Stderr, "usage: engram projects list")
+	fmt.Fprintln(os.Stderr, "       engram projects consolidate [--all] [--dry-run]")
+	fmt.Fprintln(os.Stderr, "       engram projects prune [--dry-run] [--paths-only]")
+	fmt.Fprintln(os.Stderr, "       engram projects rescue-ownership --project <name> [--session <id>]... [--observation <id>]... [--prompt <id>]...")
+}
+
+// cmdProjectsRescueOwnership assigns explicit ownership to legacy rows that
+// carry none. It reaches the local store directly, so it is available in a
+// zero-config install where ENGRAM_HTTP_TOKEN is unset and the HTTP rescue
+// endpoint is not served. Every ownership error names this command.
+func cmdProjectsRescueOwnership(cfg store.Config) {
+	params := store.ProjectRescueParams{}
+	for i := 3; i < len(os.Args); i++ {
+		next := func() (string, bool) {
+			if i+1 >= len(os.Args) {
+				return "", false
+			}
+			i++
+			return os.Args[i], true
+		}
+		switch os.Args[i] {
+		case "--project":
+			if value, ok := next(); ok {
+				params.TargetProject = value
+			}
+		case "--session":
+			if value, ok := next(); ok {
+				params.SessionIDs = append(params.SessionIDs, value)
+			}
+		case "--observation":
+			if value, ok := next(); ok {
+				id, err := strconv.ParseInt(value, 10, 64)
+				if err != nil {
+					fatal(fmt.Errorf("invalid --observation id %q: %w", value, err))
+					return
+				}
+				params.ObservationIDs = append(params.ObservationIDs, id)
+			}
+		case "--prompt":
+			if value, ok := next(); ok {
+				id, err := strconv.ParseInt(value, 10, 64)
+				if err != nil {
+					fatal(fmt.Errorf("invalid --prompt id %q: %w", value, err))
+					return
+				}
+				params.PromptIDs = append(params.PromptIDs, id)
+			}
+		}
+	}
+
+	if strings.TrimSpace(params.TargetProject) == "" {
+		fmt.Fprintln(os.Stderr, "--project <name> is required")
+		printProjectsUsage()
+		exitFunc(1)
+		return
+	}
+	if len(params.SessionIDs) == 0 && len(params.ObservationIDs) == 0 && len(params.PromptIDs) == 0 {
+		fmt.Fprintln(os.Stderr, "select at least one --session, --observation, or --prompt to rescue")
+		printProjectsUsage()
+		exitFunc(1)
+		return
+	}
+
+	s, err := storeNew(cfg)
+	if err != nil {
+		fatal(err)
+		return
+	}
+	defer s.Close()
+
+	result, err := s.RescueNullProjectOwnership(params)
+	if err != nil {
+		fatal(err)
+		return
+	}
+
+	fmt.Printf("Rescued ownership into %q: %d sessions, %d observations, %d prompts\n",
+		params.TargetProject, result.RescuedSessions, result.RescuedObservations, result.RescuedPrompts)
+	if result.Complete {
+		fmt.Println("Everything selected now belongs to the target project.")
+	} else {
+		fmt.Printf("%d selected item(s) were left behind:\n", len(result.Blocked))
+		for _, blocked := range result.Blocked {
+			owner := blocked.OwnedBy
+			if owner == "" {
+				owner = "-"
+			}
+			fmt.Printf("  %-11s %-24s %s (owner: %s)\n", blocked.Kind, blocked.ID, blocked.Reason, owner)
+		}
+	}
+	if result.Journaled {
+		fmt.Println("Local sync journal updated; autosync reports reconciliation state.")
 	}
 }
 
@@ -1719,98 +2426,34 @@ func cmdProjectsList(cfg store.Config) {
 // projectGroup represents a set of project names that should be merged.
 type projectGroup struct {
 	Names     []string
-	Canonical string // suggested canonical (most observations)
+	Canonical string // normalized operational canonical
 }
 
-// groupSimilarProjects groups projects by name similarity and shared directories.
-// Uses a simple union-find approach.
+// groupSimilarProjects groups only project names that normalize to the same value.
+// Similarity signals and shared directories are deliberately not merge eligibility.
 func groupSimilarProjects(projects []store.ProjectStats) []projectGroup {
-	n := len(projects)
-	if n == 0 {
-		return nil
-	}
-
-	// parent[i] holds the root of i's component
-	parent := make([]int, n)
-	for i := range parent {
-		parent[i] = i
-	}
-
-	var find func(int) int
-	find = func(x int) int {
-		if parent[x] != x {
-			parent[x] = find(parent[x])
-		}
-		return parent[x]
-	}
-	union := func(x, y int) {
-		rx, ry := find(x), find(y)
-		if rx != ry {
-			parent[rx] = ry
+	byNormalizedName := make(map[string][]store.ProjectStats)
+	for _, p := range projects {
+		normalized, _ := store.NormalizeProject(p.Name)
+		if normalized != "" {
+			byNormalizedName[normalized] = append(byNormalizedName[normalized], p)
 		}
 	}
 
-	// Build name-only slice and index map for FindSimilar
-	names := make([]string, n)
-	nameToIndex := make(map[string]int, n)
-	for i, p := range projects {
-		names[i] = p.Name
-		nameToIndex[p.Name] = i
-	}
-
-	// Group by name similarity
-	for i := 0; i < n; i++ {
-		similar := project.FindSimilar(projects[i].Name, names, 3)
-		for _, sm := range similar {
-			if j, ok := nameToIndex[sm.Name]; ok {
-				union(i, j)
-			}
-		}
-	}
-
-	// Group by shared directory
-	dirToProjects := make(map[string][]int)
-	for i, p := range projects {
-		for _, dir := range p.Directories {
-			if dir != "" {
-				dirToProjects[dir] = append(dirToProjects[dir], i)
-			}
-		}
-	}
-	for _, idxs := range dirToProjects {
-		for k := 1; k < len(idxs); k++ {
-			union(idxs[0], idxs[k])
-		}
-	}
-
-	// Collect components
-	components := make(map[int][]int)
-	for i := 0; i < n; i++ {
-		root := find(i)
-		components[root] = append(components[root], i)
-	}
-
-	// Build groups — skip singletons (no duplicates)
+	// Build groups — skip singletons (no normalization-equivalent names).
 	var groups []projectGroup
-	for _, idxs := range components {
-		if len(idxs) < 2 {
+	for canonical, members := range byNormalizedName {
+		if len(members) < 2 {
 			continue
 		}
-		// Suggest the one with most observations as canonical
-		bestIdx := idxs[0]
-		for _, idx := range idxs[1:] {
-			if projects[idx].ObservationCount > projects[bestIdx].ObservationCount {
-				bestIdx = idx
-			}
-		}
-		grpNames := make([]string, len(idxs))
-		for k, idx := range idxs {
-			grpNames[k] = projects[idx].Name
+		grpNames := make([]string, len(members))
+		for i, member := range members {
+			grpNames[i] = member.Name
 		}
 		sort.Strings(grpNames)
 		groups = append(groups, projectGroup{
 			Names:     grpNames,
-			Canonical: projects[bestIdx].Name,
+			Canonical: canonical,
 		})
 	}
 	// Sort groups by canonical name for deterministic output
@@ -1818,6 +2461,67 @@ func groupSimilarProjects(projects []store.ProjectStats) []projectGroup {
 		return groups[i].Canonical < groups[j].Canonical
 	})
 	return groups
+}
+
+func findNormalizationEquivalentProjects(name string, existing []string) []project.ProjectMatch {
+	normalized, _ := store.NormalizeProject(name)
+	if normalized == "" {
+		return nil
+	}
+
+	var matches []project.ProjectMatch
+	for _, candidate := range existing {
+		candidateNormalized, _ := store.NormalizeProject(candidate)
+		if candidate == name || candidateNormalized != normalized {
+			continue
+		}
+		matches = append(matches, project.ProjectMatch{
+			Name:      candidate,
+			MatchType: "normalization-equivalent",
+		})
+	}
+	return matches
+}
+
+// mergedRecordCount reports how many records a merge actually moved. The store
+// validates every source against the canonical name and fail-closes on the ones
+// it cannot prove normalization-equivalent, so a merge can succeed while moving
+// nothing at all. Callers must report that outcome honestly instead of
+// announcing a completed merge.
+func mergedRecordCount(result *store.MergeResult) int64 {
+	if result == nil {
+		return 0
+	}
+	return result.ObservationsUpdated + result.SessionsUpdated + result.PromptsUpdated
+}
+
+// reportUnmergedSources names the selected sources the store left untouched, so
+// a partially applied merge never reads as a complete one.
+func reportUnmergedSources(sources []string, result *store.MergeResult) {
+	merged := make(map[string]bool, len(result.SourcesMerged))
+	for _, name := range result.SourcesMerged {
+		merged[name] = true
+	}
+
+	// SourcesMerged holds the trimmed spelling the store actually rewrote, while
+	// sources holds the raw spellings the operator selected. Only a source that
+	// is literally the canonical name was a no-op by request.
+	var skipped []string
+	seen := make(map[string]bool, len(sources))
+	for _, source := range sources {
+		if strings.TrimSpace(source) == "" || source == result.Canonical {
+			continue
+		}
+		if merged[strings.TrimSpace(source)] || seen[source] {
+			continue
+		}
+		seen[source] = true
+		skipped = append(skipped, source)
+	}
+	if len(skipped) == 0 {
+		return
+	}
+	fmt.Printf("  Not merged (no records moved): %s\n", strings.Join(skipped, ", "))
 }
 
 func cmdProjectsConsolidate(cfg store.Config) {
@@ -1844,7 +2548,12 @@ func cmdProjectsConsolidate(cfg store.Config) {
 		if err != nil {
 			fatal(err)
 		}
-		canonical := detectProject(cwd)
+		res := detectProjectFull(cwd)
+		if res.Error != nil {
+			fatal(res.Error)
+			return
+		}
+		canonical, _ := store.NormalizeProject(res.Project)
 
 		allNames, err := s.ListProjectNames()
 		if err != nil {
@@ -1863,43 +2572,13 @@ func cmdProjectsConsolidate(cfg store.Config) {
 			fmt.Printf("Note: %q has no existing memories. Merging will move memories into this new project name.\n", canonical)
 		}
 
-		// Find candidates by name similarity
-		similar := project.FindSimilar(canonical, allNames, 3)
+		// Only normalization-equivalent legacy names are safe automatic candidates.
+		similar := findNormalizationEquivalentProjects(canonical, allNames)
 
-		// Also find candidates by shared directory (catches renames like sdd-agent-team → agent-teams-lite)
 		allStats, _ := s.ListProjectsWithStats()
 		statsMap := make(map[string]store.ProjectStats)
-		var cwdDirs []string // directories for the canonical project
 		for _, ps := range allStats {
 			statsMap[ps.Name] = ps
-			if ps.Name == canonical {
-				cwdDirs = ps.Directories
-			}
-		}
-		// If canonical has no stats yet, use cwd as its directory
-		if len(cwdDirs) == 0 {
-			cwdDirs = []string{cwd}
-		}
-		// Find projects sharing a directory with the canonical
-		similarNames := make(map[string]bool)
-		for _, sm := range similar {
-			similarNames[sm.Name] = true
-		}
-		for _, ps := range allStats {
-			if ps.Name == canonical || similarNames[ps.Name] {
-				continue
-			}
-			for _, d := range ps.Directories {
-				for _, cd := range cwdDirs {
-					if d == cd {
-						similar = append(similar, project.ProjectMatch{
-							Name:      ps.Name,
-							MatchType: "shared directory",
-						})
-						similarNames[ps.Name] = true
-					}
-				}
-			}
 		}
 
 		if len(similar) == 0 {
@@ -1917,17 +2596,19 @@ func cmdProjectsConsolidate(cfg store.Config) {
 			fmt.Printf("  [%d] %-30s %3d obs  (%s)\n", i+1, sm.Name, obs, sm.MatchType)
 		}
 
-		if dryRun {
-			fmt.Printf("\n[dry-run] Would merge %d project(s) into %q\n", len(similar), canonical)
-			return
-		}
-
 		fmt.Printf("\nSelect which to merge into %q (comma-separated numbers, 'all', or 'none'): ", canonical)
 		var answer string
-		scanInputLine(&answer)
+		if n, err := scanInputLine(&answer); err != nil && dryRun && n == 0 {
+			fatal(fmt.Errorf("dry-run requires a confirmed selection: %w", err))
+			return
+		}
 		answer = strings.TrimSpace(strings.ToLower(answer))
 
 		if answer == "none" || answer == "n" || answer == "" {
+			if dryRun && answer == "" {
+				fatal(errors.New("dry-run requires a confirmed selection"))
+				return
+			}
 			fmt.Println("Cancelled.")
 			return
 		}
@@ -1944,6 +2625,9 @@ func cmdProjectsConsolidate(cfg store.Config) {
 				idx := 0
 				if _, err := fmt.Sscanf(part, "%d", &idx); err != nil || idx < 1 || idx > len(similar) {
 					fmt.Fprintf(os.Stderr, "Invalid selection: %q (expected 1-%d)\n", part, len(similar))
+					if dryRun {
+						exitFunc(1)
+					}
 					return
 				}
 				sources = append(sources, similar[idx-1].Name)
@@ -1954,6 +2638,10 @@ func cmdProjectsConsolidate(cfg store.Config) {
 			fmt.Println("Nothing selected.")
 			return
 		}
+		if dryRun {
+			fmt.Printf("\n[dry-run] Would merge %d project(s) into %q\n", len(sources), canonical)
+			return
+		}
 
 		fmt.Printf("\nMerging %d project(s) into %q...\n", len(sources), canonical)
 		result, err := s.MergeProjects(sources, canonical)
@@ -1961,14 +2649,21 @@ func cmdProjectsConsolidate(cfg store.Config) {
 			fatal(err)
 		}
 
-		fmt.Printf("Done! Merged into %q:\n", result.Canonical)
+		if mergedRecordCount(result) == 0 {
+			fmt.Printf("Nothing merged into %q: the store moved no records for the %d selected project(s).\n",
+				result.Canonical, len(sources))
+			return
+		}
+
+		fmt.Printf("Done! Merged %d project(s) into %q:\n", len(result.SourcesMerged), result.Canonical)
 		fmt.Printf("  Observations: %d\n", result.ObservationsUpdated)
 		fmt.Printf("  Sessions:     %d\n", result.SessionsUpdated)
 		fmt.Printf("  Prompts:      %d\n", result.PromptsUpdated)
+		reportUnmergedSources(sources, result)
 		return
 	}
 
-	// --all mode: group all projects by similarity + shared directories
+	// --all mode: group all projects by normalization equivalence.
 	projects, err := s.ListProjectsWithStats()
 	if err != nil {
 		fatal(err)
@@ -2027,23 +2722,30 @@ func cmdProjectsConsolidate(cfg store.Config) {
 			continue
 		}
 
+		renameTarget := ""
 		if answer == "rename" || answer == "r" {
 			fmt.Printf("  Enter canonical name: ")
-			scanInputLine(&canonical)
-			canonical = strings.TrimSpace(canonical)
-			if canonical == "" {
+			var input string
+			scanInputLine(&input)
+			input = strings.TrimSpace(input)
+			if input == "" {
 				fmt.Println("  Empty input, skipping.")
 				fmt.Println()
 				continue
 			}
-			answer = "all" // after rename, merge everything into the new name
+			// Merging only ever targets the group's normalization-equivalent
+			// canonical; the rename is applied afterwards as an explicit
+			// project migration so sync identity follows the new name.
+			renameTarget, _ = store.NormalizeProject(input)
+			answer = "all" // after rename, merge everything then migrate
 		}
+		mergeCanonical, _ := store.NormalizeProject(canonical)
 
 		// Determine which sources to merge
 		var sources []string
 		if answer == "all" || answer == "a" || answer == "y" || answer == "yes" {
 			for _, name := range g.Names {
-				if name != canonical {
+				if name != mergeCanonical {
 					sources = append(sources, name)
 				}
 			}
@@ -2058,7 +2760,7 @@ func cmdProjectsConsolidate(cfg store.Config) {
 					continue
 				}
 				selected := g.Names[idx-1]
-				if selected != canonical {
+				if selected != mergeCanonical {
 					sources = append(sources, selected)
 				}
 			}
@@ -2069,22 +2771,45 @@ func cmdProjectsConsolidate(cfg store.Config) {
 			continue
 		}
 
-		result, err := s.MergeProjects(sources, canonical)
+		result, err := s.MergeProjects(sources, mergeCanonical)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "  Error merging: %v\n", err)
 			fmt.Println()
 			continue
 		}
-		fmt.Printf("  Merged: %d obs, %d sessions, %d prompts\n\n",
-			result.ObservationsUpdated, result.SessionsUpdated, result.PromptsUpdated)
+		if mergedRecordCount(result) == 0 {
+			fmt.Printf("  Nothing merged into %q: the store moved no records for the %d selected project(s).\n",
+				mergeCanonical, len(sources))
+		} else {
+			fmt.Printf("  Merged: %d obs, %d sessions, %d prompts\n",
+				result.ObservationsUpdated, result.SessionsUpdated, result.PromptsUpdated)
+			reportUnmergedSources(sources, result)
+		}
+
+		if renameTarget != "" && renameTarget != mergeCanonical {
+			migrateResult, err := s.MigrateProject(mergeCanonical, renameTarget)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "  Error renaming %q → %q: %v\n", mergeCanonical, renameTarget, err)
+				fmt.Println()
+				continue
+			}
+			fmt.Printf("  Renamed %q → %q: %d obs, %d sessions, %d prompts\n",
+				mergeCanonical, renameTarget,
+				migrateResult.ObservationsUpdated, migrateResult.SessionsUpdated, migrateResult.PromptsUpdated)
+		}
+		fmt.Println()
 	}
 }
 
 func cmdProjectsPrune(cfg store.Config) {
 	dryRun := false
+	pathsOnly := false
 	for i := 3; i < len(os.Args); i++ {
-		if os.Args[i] == "--dry-run" {
+		switch os.Args[i] {
+		case "--dry-run":
 			dryRun = true
+		case "--paths-only":
+			pathsOnly = true
 		}
 	}
 
@@ -2099,15 +2824,21 @@ func cmdProjectsPrune(cfg store.Config) {
 		fatal(err)
 	}
 
-	// Find projects with 0 observations
+	// Find projects with 0 observations.
 	var candidates []store.ProjectStats
 	for _, ps := range allStats {
-		if ps.ObservationCount == 0 {
-			candidates = append(candidates, ps)
+		if ps.ObservationCount != 0 || (pathsOnly && !isPathLikeProjectName(ps.Name)) {
+			continue
 		}
+		candidates = append(candidates, ps)
 	}
+	sort.Slice(candidates, func(i, j int) bool { return candidates[i].Name < candidates[j].Name })
 
 	if len(candidates) == 0 {
+		if pathsOnly {
+			fmt.Println("No path-named projects to prune.")
+			return
+		}
 		fmt.Println("No empty projects to prune.")
 		return
 	}
@@ -2154,35 +2885,218 @@ func cmdProjectsPrune(cfg store.Config) {
 
 	totalSessions := int64(0)
 	totalPrompts := int64(0)
+	successful := 0
 	for _, ps := range selected {
-		result, err := s.PruneProject(ps.Name)
+		result, err := storePruneProject(s, ps.Name)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "Error pruning %q: %v\n", ps.Name, err)
 			continue
 		}
+		successful++
 		totalSessions += result.SessionsDeleted
 		totalPrompts += result.PromptsDeleted
 	}
 
-	fmt.Printf("\nPruned %d project(s): %d sessions, %d prompts removed.\n", len(selected), totalSessions, totalPrompts)
+	fmt.Printf("\nPruned %d project(s): %d sessions, %d prompts removed.\n", successful, totalSessions, totalPrompts)
 }
 
-func cmdSetup() {
-	agents := setupSupportedAgents()
+func cmdInit() {
+	var (
+		force       bool
+		projectName string
+	)
 
-	// If agent name given directly: engram setup opencode
-	if len(os.Args) > 2 && !strings.HasPrefix(os.Args[2], "-") {
-		result, err := setupInstallAgent(os.Args[2])
+	args := os.Args[2:]
+	for i := 0; i < len(args); i++ {
+		token := args[i]
+		switch {
+		case token == "-h" || token == "--help" || token == "help":
+			fmt.Println("usage: engram init [project_name] [--force]")
+			return
+		case token == "-f" || token == "--force":
+			force = true
+		case strings.HasPrefix(token, "-"):
+			fmt.Fprintf(os.Stderr, "engram: unknown flag: %s\n\nusage: engram init [project_name] [--force]\n", token)
+			exitFunc(1)
+			return
+		default:
+			if projectName == "" {
+				projectName = token
+			} else {
+				fmt.Fprintf(os.Stderr, "engram: unexpected argument: %s\n\nusage: engram init [project_name] [--force]\n", token)
+				exitFunc(1)
+				return
+			}
+		}
+	}
+
+	cwd, err := os.Getwd()
+	if err != nil {
+		fatal(fmt.Errorf("get current directory: %w", err))
+		return
+	}
+
+	if projectName == "" {
+		projectName = filepath.Base(cwd)
+	}
+
+	trimmed := strings.TrimSpace(projectName)
+	if trimmed == "" {
+		fatal(errors.New("project name is required"))
+		return
+	}
+	if strings.ContainsAny(trimmed, `/\\`) {
+		fatal(errors.New("project name must be a name, not a path"))
+		return
+	}
+	for _, r := range trimmed {
+		if r < 0x20 || r == 0x7f {
+			fatal(errors.New("project name contains control characters"))
+			return
+		}
+	}
+
+	data := map[string]string{
+		"project_name": trimmed,
+	}
+	bytes, err := json.MarshalIndent(data, "", "  ")
+	if err != nil {
+		fatal(fmt.Errorf("marshal config: %w", err))
+		return
+	}
+	bytes = append(bytes, '\n')
+
+	if err := writeInitConfig(cwd, bytes, force); err != nil {
+		fatal(err)
+		return
+	}
+
+	fmt.Printf("Initialized Engram project %q in .engram/config.json\n", trimmed)
+}
+
+func isPathLikeProjectName(name string) bool {
+	return strings.ContainsAny(name, `/\`)
+}
+
+// cmdSetup classifies os.Args[2:] with a two-pass, order-independent
+// algorithm. The FIRST pass scans every token and only
+// accumulates classification state — it never dispatches mid-loop. This
+// guarantees a token like --protocol=<v> is always parsed regardless of
+// what precedes it (e.g. an earlier unrecognized hyphen-prefixed token no
+// longer short-circuits the loop before later tokens are read). The SECOND
+// pass dispatches once, in a fixed priority order, using the fully
+// accumulated state: helpSeen > extraBareSeen > unknownFlagSeen > slug
+// present > protocol-only > no args.
+func cmdSetup(cfg store.Config) {
+	args := os.Args[2:]
+
+	var (
+		helpSeen        bool
+		protocolRaw     string
+		protocolFlag    bool
+		mcpOnly         bool
+		slug            string
+		slugSeen        bool
+		extraBareSeen   bool
+		unknownFlagSeen bool
+	)
+
+	for i := 0; i < len(args); i++ {
+		token := args[i]
+		switch {
+		case token == "--help" || token == "-h" || token == "help":
+			helpSeen = true
+		case token == "--protocol":
+			if i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") {
+				protocolRaw = args[i+1]
+				i++
+			} else {
+				// Dangling --protocol: either it's the last token, or the
+				// next token is itself a flag (e.g. `--protocol --help`).
+				// Do NOT consume the next token as the value — leave it to
+				// be classified normally on the next iteration so
+				// `--protocol --help` still shows usage.
+				protocolRaw = ""
+			}
+			protocolFlag = true
+		case strings.HasPrefix(token, "--protocol="):
+			protocolRaw = strings.TrimPrefix(token, "--protocol=")
+			protocolFlag = true
+		case token == "--mcp-only":
+			mcpOnly = true
+		case strings.HasPrefix(token, "-"):
+			// Unrecognized hyphen-prefixed token: record it but keep
+			// scanning so a --protocol appearing later is still parsed
+			// (regression fix).
+			unknownFlagSeen = true
+		default:
+			if slugSeen {
+				extraBareSeen = true
+			} else {
+				slug = token
+				slugSeen = true
+			}
+		}
+	}
+
+	switch {
+	case helpSeen:
+		printSetupUsage()
+		return
+	case extraBareSeen:
+		fmt.Fprintln(os.Stderr, "usage: engram setup [<agent>] [--protocol=slim|full]")
+		exitFunc(1)
+		return
+	case unknownFlagSeen:
+		// Preserve the legacy fallback to the interactive menu (keeps
+		// TestCmdSetupHyphenArgFallsBackToInteractive green), but forward
+		// the already-parsed --protocol mode (if any) instead of dropping
+		// it, regardless of the unknown flag's position.
+		mode := ""
+		if protocolFlag {
+			mode = resolveProtocolModeFlag(protocolRaw)
+		}
+		cmdSetupInteractive(cfg, mode)
+		return
+	case mcpOnly:
+		if !slugSeen || slug != "claude-code" {
+			fatal(fmt.Errorf("--mcp-only requires claude-code"))
+			return
+		}
+		if err := setupEnsureClaudeCodeUserMCP(); err != nil {
+			fatal(err)
+		}
+		return
+	case slugSeen:
+		result, err := setupInstallAgent(slug)
 		if err != nil {
 			fatal(err)
+		}
+		if protocolFlag {
+			mode := resolveProtocolModeFlag(protocolRaw)
+			applyProtocolMode(cfg, slug, mode)
+			warnIfClaudeCodeSlimUnverified(slug, mode)
 		}
 		fmt.Printf("✓ Installed %s plugin (%d files)\n", result.Agent, result.Files)
 		fmt.Printf("  → %s\n", result.Destination)
 		printPostInstall(result)
-		return
+	default:
+		// No slug: interactive menu. Mode (if any) applies to whichever
+		// slug the user selects.
+		mode := ""
+		if protocolFlag {
+			mode = resolveProtocolModeFlag(protocolRaw)
+		}
+		cmdSetupInteractive(cfg, mode)
 	}
+}
 
-	// Interactive selection
+// cmdSetupInteractive renders the agent picker and installs the chosen
+// agent. mode is the already-resolved --protocol value ("slim"/"full") from
+// a slug-less invocation, or "" when --protocol was not given at all.
+func cmdSetupInteractive(cfg store.Config, mode string) {
+	agents := setupSupportedAgents()
+
 	fmt.Println("engram setup — Install agent plugin")
 	fmt.Println()
 	fmt.Println("Which agent do you want to set up?")
@@ -2210,18 +3124,174 @@ func cmdSetup() {
 	if err != nil {
 		fatal(err)
 	}
+	if mode != "" {
+		applyProtocolMode(cfg, selected.Name, mode)
+		warnIfClaudeCodeSlimUnverified(selected.Name, mode)
+	}
 
 	fmt.Printf("✓ Installed %s plugin (%d files)\n", result.Agent, result.Files)
 	fmt.Printf("  → %s\n", result.Destination)
 	printPostInstall(result)
 }
 
+// printSetupUsage prints `engram setup --help` output. Its Flags section
+// MUST contain the literal "--protocol" (Guarantee 1); it must never read
+// stdin (Guarantee 2 — safe under a detached/non-TTY stdin).
+func printSetupUsage() {
+	fmt.Println("usage: engram setup [<agent>] [--protocol=slim|full]")
+	fmt.Println()
+	fmt.Println("Install an agent plugin (claude-code, opencode, codex, ...).")
+	fmt.Println("Without <agent>, shows an interactive menu.")
+	fmt.Println()
+	fmt.Println("Flags:")
+	fmt.Println("  --protocol=<slim|full>  Set the session-start protocol verbosity for the")
+	fmt.Println("                          installed agent slug (default: full). Unknown or")
+	fmt.Println("                          missing values fall back to full with a warning.")
+	fmt.Println("                          slim currently only takes effect for claude-code,")
+	fmt.Println("                          and only with a clean tagged engram release >= 1.4.0.")
+	fmt.Println("                          Claude Code slim also requires Engram plugin >= 0.1.1;")
+	fmt.Println("                          setup warns, but continues, when it cannot verify it.")
+	fmt.Println("  --help, -h              Show this help and exit.")
+}
+
+// resolveProtocolModeFlag normalizes a --protocol value to "slim" or "full".
+// Unknown or empty values fall back to "full" with a non-fatal stderr
+// warning — an invalid --protocol value never fails `engram setup`.
+func resolveProtocolModeFlag(raw string) string {
+	v := strings.ToLower(strings.TrimSpace(raw))
+	switch v {
+	case setup.ProtocolModeSlim:
+		return setup.ProtocolModeSlim
+	case setup.ProtocolModeFull:
+		return setup.ProtocolModeFull
+	default:
+		fmt.Fprintf(os.Stderr, "warning: unknown --protocol value %q, defaulting to full\n", raw)
+		return setup.ProtocolModeFull
+	}
+}
+
+// applyProtocolMode persists the resolved protocol mode for slug, using the
+// SAME cfg.DataDir main() resolved (ENGRAM_DATA_DIR override included) so the
+// `protocol-mode` subcommand's read path matches this write path (JD-005). A
+// write failure is reported as a non-fatal warning — it never fails setup.
+func applyProtocolMode(cfg store.Config, slug, mode string) {
+	if err := setup.WriteProtocolMode(cfg.DataDir, slug, mode); err != nil {
+		fmt.Fprintf(os.Stderr, "warning: could not persist protocol mode: %v\n", err)
+	}
+
+	classification := classifyProtocolVersion(version)
+	if mode != setup.ProtocolModeSlim || classification == protocolVersionSupported {
+		return
+	}
+
+	if classification == protocolVersionBelowFloor {
+		fmt.Fprintf(os.Stderr, "warning: slim will remain full: engram %q is below 1.4.0; install a clean tagged release at or above 1.4.0.\n", strings.TrimSpace(version))
+		return
+	}
+	fmt.Fprintf(os.Stderr, "warning: slim will remain full: engram %q is not a clean tagged release; install a clean tagged release at or above 1.4.0.\n", strings.TrimSpace(version))
+}
+
+func warnIfClaudeCodeSlimUnverified(slug, mode string) {
+	if slug != "claude-code" || mode != setup.ProtocolModeSlim {
+		return
+	}
+	if err := setupVerifyClaudeCodeSlim(); err != nil {
+		fmt.Fprintf(os.Stderr, "warning: unable to verify the Claude Code Engram plugin supports --protocol=slim (requires plugin 0.1.1+): %v\n", err)
+		fmt.Fprintln(os.Stderr, "  Update the plugin through your normal Claude Code plugin update path, then restart Claude Code.")
+		fmt.Fprintln(os.Stderr, "  Session-only plugins loaded with `claude --plugin-dir ...` cannot be detected by this check.")
+	}
+}
+
+// cmdProtocolMode implements `engram protocol-mode <slug>`: prints "slim" to
+// stdout ONLY when the persisted mode for slug is "slim" AND the running
+// binary's version meets the slim floor (>= 1.4.0); any other case
+// (unrecognized slug, missing/corrupted mode file, version below floor,
+// unparseable version) prints "full". All branching lives here in Go so it
+// runs under `go test` — the Claude Code hook scripts only read this single
+// line of stdout.
+func cmdProtocolMode(cfg store.Config) {
+	if len(os.Args) < 3 {
+		fmt.Fprintln(os.Stderr, "usage: engram protocol-mode <slug>")
+		exitFunc(1)
+		return
+	}
+	slug := os.Args[2]
+
+	mode := setup.ReadProtocolMode(cfg.DataDir, slug)
+	if mode == setup.ProtocolModeSlim && meetsProtocolVersionFloor(version) {
+		fmt.Println(setup.ProtocolModeSlim)
+		return
+	}
+	fmt.Println(setup.ProtocolModeFull)
+}
+
+// protocolVersionFloor is the minimum engram version required to honor a
+// persisted "slim" protocol-mode: the slim status block relies on the
+// MCP serverInstructions duplication fix shipped in this release.
+var protocolVersionFloor = [3]int{1, 4, 0}
+
+type protocolVersionClassification uint8
+
+const (
+	protocolVersionUnsupported protocolVersionClassification = iota
+	protocolVersionBelowFloor
+	protocolVersionSupported
+)
+
+// classifyProtocolVersion distinguishes clean releases that can use slim from
+// releases below the floor and development, pseudo, dirty, or other non-release
+// build versions. Legacy numeric versions such as "1.4" remain supported.
+func classifyProtocolVersion(v string) protocolVersionClassification {
+	v = strings.TrimPrefix(strings.TrimSpace(v), "v")
+	segments := strings.Split(v, ".")
+	if len(segments) < 2 || len(segments) > 3 {
+		return protocolVersionUnsupported
+	}
+
+	var parts [3]int
+	for i, segment := range segments {
+		if segment == "" {
+			return protocolVersionUnsupported
+		}
+		n, err := strconv.Atoi(segment)
+		if err != nil || n < 0 {
+			return protocolVersionUnsupported
+		}
+		parts[i] = n
+	}
+
+	for i := 0; i < 3; i++ {
+		if parts[i] != protocolVersionFloor[i] {
+			if parts[i] > protocolVersionFloor[i] {
+				return protocolVersionSupported
+			}
+			return protocolVersionBelowFloor
+		}
+	}
+	return protocolVersionSupported
+}
+
+// meetsProtocolVersionFloor reports whether v is a clean release at or above
+// protocolVersionFloor. Unsupported versions fall back to "full".
+func meetsProtocolVersionFloor(v string) bool {
+	return classifyProtocolVersion(v) == protocolVersionSupported
+}
+
+// printPostInstall prints the agent-specific next steps after a successful
+// setup run, including MCP registration status and allowlist prompts.
 func printPostInstall(result *setup.Result) {
 	switch result.Agent {
 	case "opencode":
 		fmt.Println("\nNext steps:")
-		fmt.Println("  1. Restart OpenCode — plugin + MCP server are ready")
-		fmt.Println("  2. The plugin auto-starts the Engram HTTP server when needed")
+		if result.MCPConfigured {
+			fmt.Println("  1. Configuration written: the OpenCode plugin and Engram MCP registration.")
+		} else {
+			fmt.Println("  1. Plugin written, but Engram MCP registration needs the manual configuration shown above.")
+		}
+		fmt.Println("  2. Restart OpenCode, then run `opencode mcp list` to confirm that OpenCode reports Engram connected.")
+		fmt.Println("  3. Start a new OpenCode agent session and confirm it can use an `engram_mem_*` tool before relying on Engram.")
+		fmt.Println("     Setup and server connectivity checks cannot verify tool exposure in the active agent session.")
+		fmt.Println("  4. The plugin auto-starts the Engram HTTP server when needed.")
 		if result.TUIPluginEnabled {
 			fmt.Println("\nAlso enabled: opencode-subagent-statusline in tui.json — sub-agent activity in the sidebar/footer.")
 		}
@@ -2231,7 +3301,7 @@ func printPostInstall(result *setup.Result) {
 		fmt.Println("  2. Verify with: pi list")
 	case "claude-code":
 		// Offer to add engram tools to the permissions allowlist
-		fmt.Print("\nAdd engram tools to ~/.claude/settings.json allowlist?\n")
+		fmt.Printf("\nAdd engram tools to %s allowlist?\n", setup.ClaudeCodeSettingsPath())
 		fmt.Print("This prevents Claude Code from asking permission on every tool call.\n")
 		fmt.Print("Add to allowlist? (y/N): ")
 		var answer string
@@ -2240,29 +3310,39 @@ func printPostInstall(result *setup.Result) {
 		if answer == "y" || answer == "yes" {
 			if err := setupAddClaudeCodeAllowlist(); err != nil {
 				fmt.Fprintf(os.Stderr, "  warning: could not update allowlist: %v\n", err)
-				fmt.Fprintln(os.Stderr, "  You can add them manually to permissions.allow in ~/.claude/settings.json")
+				fmt.Fprintf(os.Stderr, "  You can add them manually to permissions.allow in %s\n", setup.ClaudeCodeSettingsPath())
 			} else {
 				fmt.Println("  ✓ Engram tools added to allowlist")
 			}
 		} else {
-			fmt.Println("  Skipped. You can add them later to permissions.allow in ~/.claude/settings.json")
+			fmt.Printf("  Skipped. You can add them later to permissions.allow in %s\n", setup.ClaudeCodeSettingsPath())
 		}
 
 		fmt.Println("\nNext steps:")
 		fmt.Println("  1. Restart Claude Code — the plugin is active immediately")
 		fmt.Println("  2. Verify with: claude plugin list")
-		fmt.Println("  3. MCP config written to ~/.claude/mcp/engram.json using absolute binary path")
-		fmt.Println("     (survives plugin auto-updates; re-run 'engram setup claude-code' if you move the binary)")
-	case "gemini-cli":
-		fmt.Println("\nNext steps:")
-		fmt.Println("  1. Restart Gemini CLI so MCP config is reloaded")
-		fmt.Println("  2. Verify ~/.gemini/settings.json includes mcpServers.engram")
-		fmt.Println("  3. Verify ~/.gemini/system.md + ~/.gemini/.env exist for compaction recovery")
-	case "codex":
-		fmt.Println("\nNext steps:")
-		fmt.Println("  1. Restart Codex so MCP config is reloaded")
-		fmt.Println("  2. Verify ~/.codex/config.toml has [mcp_servers.engram]")
-		fmt.Println("  3. Verify model_instructions_file + experimental_compact_prompt_file are set")
+		if result.MCPConfigured {
+			fmt.Printf("  3. Claude CLI registered the user MCP server in %s using an absolute binary path\n", setup.ClaudeCodeUserMCPPath())
+			fmt.Println("     If the binary moves, run: claude mcp remove engram --scope user")
+			fmt.Println("     Then re-run: engram setup claude-code")
+		} else {
+			fmt.Println("  3. MCP configuration was not written. Re-run 'engram setup claude-code' after resolving the reported error.")
+		}
+	default:
+		// Every other agent's "next steps" are declared as data in the registry,
+		// so the message is rendered generically instead of one case per agent.
+		printNextSteps(setup.PostInstallSteps(result.Agent))
+	}
+}
+
+// printNextSteps renders a numbered "Next steps" list, or nothing when empty.
+func printNextSteps(steps []string) {
+	if len(steps) == 0 {
+		return
+	}
+	fmt.Println("\nNext steps:")
+	for i, step := range steps {
+		fmt.Printf("  %d. %s\n", i+1, step)
 	}
 }
 
@@ -2276,34 +3356,58 @@ Usage:
 
 Commands:
   serve [port]       Start HTTP API server (default: 7437)
-  mcp [--tools=PROFILE]
+  mcp [--tools=PROFILE] [--project NAME]
                      Start MCP server (stdio transport, for any AI agent)
-                       Profiles: agent (15 tools), admin (4 tools), all (default, 19)
+                        Profiles: agent (18 tools), admin (4 tools), all (default, 22)
                        Combine: --tools=agent,admin or pick individual tools
                        Example: engram mcp --tools=agent
+                       --project NAME  Set process-level default project (overrides cwd detection).
+                                       Also accepted as ENGRAM_PROJECT=NAME env var.
   tui                Launch interactive terminal UI
-  search <query>     Search memories [--type TYPE] [--project PROJECT] [--scope SCOPE] [--limit N]
+  test [suite] [--quick] [--json]
+                     Run isolated local reliability and performance self-tests
+                       suites: reliability, performance (default: both)
+  search <query>     Search memories [--type TYPE] [--project PROJECT|--all] [--scope SCOPE] [--limit N] [--match all|any]
   save <title> <msg> Save a memory  [--type TYPE] [--project PROJECT] [--scope SCOPE]
-  timeline <obs_id>  Show chronological context around an observation [--before N] [--after N]
+  delete <obs_id>    Delete an observation [--hard] (soft-delete by default; --hard removes permanently)
+  delete session <id>
+                     Delete a session by ID (session must have no observations)
+  delete prompt <id>
+                     Delete a prompt by ID (permanent)
+  delete project <name> [--hard]
+                     Cascade-delete a project: soft-deletes observations (or hard if --hard),
+                     removes prompts; with --hard also removes sessions
+  timeline <obs_id>  Show chronological context around an observation [--before N] [--after N] [--project PROJECT|--all]
   conflicts <sub>   Inspect and manage memory conflict relations
                        list     [--project P]  [--status S]  [--since RFC3339]  [--limit N]
                        show     <relation_id>
                        stats    [--project P]
-                       scan     [--project P]  [--since RFC3339]  [--dry-run]  [--apply]  [--max-insert N]
-                                [--semantic]  [--concurrency N]  [--timeout-per-call SECONDS]
+                       scan     [--project P]  [--since RFC3339]  [--limit N]  [--cursor ID]
+                                [--dry-run]  [--apply]  [--max-insert N]  [--semantic]  [--concurrency N]  [--timeout-per-call SECONDS]
                                 [--max-semantic N]  [--yes]
                        deferred [--status S]  [--limit N]  [--inspect SYNC_ID]  [--replay]
   doctor             Run read-only operational diagnostics [--json] [--project P] [--check CODE]
-  context [project]  Show recent context from previous sessions
-  stats              Show memory system statistics
-  export [file]      Export all memories to JSON (default: engram-export.json)
+  context [project] [--project PROJECT|--all] [--scope SCOPE]
+                     Show recent context from previous sessions
+  stats [--project PROJECT|--all]
+                     Show memory system statistics
+  export [file] [--project PROJECT|--all]
+                     Export memories to JSON (default: engram-export.json)
   import <file>      Import memories from a JSON export file
+  init [name]        Initialize an Engram project (.engram/config.json) in current directory
+                       --force, -f   Overwrite existing .engram/config.json
   projects list      List all projects with observation, session, and prompt counts
   projects consolidate [--all] [--dry-run]
                      Merge similar project names into one canonical name
                        --all      Scan ALL projects for similar name groups
                        --dry-run  Preview what would be merged (no changes)
-  setup [agent]      Install/setup agent integration (opencode, pi, claude-code, gemini-cli, codex)
+  projects prune [--dry-run] [--paths-only]
+                     Remove projects with no observations
+                       --dry-run     Preview projects without removing data
+                       --paths-only  Limit pruning to project names containing / or \
+  setup [agent]      Install/setup agent integration (opencode, pi, claude-code,
+                     gemini-cli, codex, antigravity-cli, windsurf, qwen, kiro,
+                     cursor, vscode-copilot, kilocode)
   sync               Export new memories as compressed chunk to .engram/
                          --import   Import new chunks from .engram/ into local DB
                          --status   Show sync status
@@ -2315,9 +3419,11 @@ Commands:
 	                        enroll     Enroll a project for cloud sync
 	                        config     Set cloud server URL
 	                        serve      Run cloud backend + dashboard
-  obsidian-export    Export memories to an Obsidian-compatible markdown vault
+  obsidian-export [--project PROJECT|--all]
+                     Export memories to an Obsidian-compatible markdown vault
                        --vault         Path to Obsidian vault root (required)
-                       --project       Filter export to a single project (optional)
+                        --project       Filter export to a single project (optional; cannot combine with --all)
+                        --all           Export every project
                        --limit         Cap exported observations at N (optional)
                        --since         Export only observations after this date, e.g. 2026-01-01 (optional)
                        --force         Ignore incremental state, full re-export (optional)
@@ -2331,7 +3437,30 @@ Commands:
 Environment:
   ENGRAM_DATA_DIR    Override data directory (default: ~/.engram)
   ENGRAM_PORT        Override HTTP server port (default: 7437)
-  ENGRAM_PROJECT     Default project hint for serve sync status fallback
+  ENGRAM_PROJECT     Process-level default project override, applied by every entry point
+                     with one precedence rule: explicit request project (engram save --project,
+                     an MCP tool project argument) > process override (engram mcp --project,
+                     then ENGRAM_PROJECT) > cwd detection.
+                     For "engram save": owns the observation when --project is omitted.
+                     For "engram serve": fallback for GET /sync/status with no project param.
+                     For "engram mcp": sets DefaultProject, overriding cwd detection for all tools.
+  ENGRAM_HTTP_TOKEN  Optional Bearer auth for local HTTP server (engram serve).
+                     When set, the following routes require Authorization: Bearer <token>:
+                       DELETE /sessions/{id}, DELETE /observations/{id}, DELETE /prompts/{id},
+                       GET /export, POST /import
+                     POST /projects/rescue-ownership and deprecated alias POST /projects/migrate
+                       always require a configured token and matching Bearer credential; unset returns 503.
+                     Comparison is constant-time. Token is read per-request (no restart needed).
+                     Other routes remain open when unset (zero-config default).
+  ENGRAM_TIMEZONE    Timezone for timestamp display in TUI and cloud dashboard.
+                     Accepts any IANA zone name (e.g. America/New_York, Europe/Berlin).
+                     Falls back to system local time when unset or invalid.
+  ENGRAM_AGENT_CLI   LLM runner for conflicts scan --semantic (claude or opencode)
+  ENGRAM_CLOUD_AUTOSYNC
+                     Set to 1 to enable background autosync; also requires
+                     ENGRAM_CLOUD_TOKEN and ENGRAM_CLOUD_SERVER
+  ENGRAM_CLOUD_SERVER
+                     Cloud server URL used by autosync and engram sync --cloud
   ENGRAM_DATABASE_URL
                      Postgres DSN for engram cloud serve
   ENGRAM_CLOUD_HOST  Bind host for engram cloud serve (default: 127.0.0.1)
@@ -2343,12 +3472,13 @@ Environment:
                      Cannot be combined with ENGRAM_CLOUD_TOKEN
                      Cannot be combined with ENGRAM_CLOUD_ADMIN
   ENGRAM_CLOUD_ALLOWED_PROJECTS
-	                     Comma-separated project allowlist enforced by cloud server
-	                     Required for cloud serve in BOTH token auth and insecure no-auth mode
-	ENGRAM_JWT_SECRET   Required in authenticated cloud serve mode (ENGRAM_CLOUD_TOKEN set);
-	                     must be explicitly set to a non-default value
-	ENGRAM_CLOUD_ADMIN  Optional admin-only dashboard token in authenticated mode
-	                     Ignored/rejected in insecure mode (ENGRAM_CLOUD_INSECURE_NO_AUTH=1)
+                     Comma-separated project allowlist enforced by cloud server.
+                     Required for cloud serve in BOTH token auth and insecure no-auth mode.
+                     Use * to allow all projects (dev/internal deploys).
+  ENGRAM_JWT_SECRET  Required in authenticated cloud serve mode (ENGRAM_CLOUD_TOKEN set);
+                     must be explicitly set to a non-default value
+  ENGRAM_CLOUD_ADMIN Optional admin-only dashboard token in authenticated mode
+                     Ignored/rejected in insecure mode (ENGRAM_CLOUD_INSECURE_NO_AUTH=1)
 
 MCP Configuration (add to your agent's config):
   {

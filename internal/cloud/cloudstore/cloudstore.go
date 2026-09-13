@@ -11,10 +11,10 @@ import (
 	"sync"
 	"time"
 
-	"github.com/Gentleman-Programming/engram/internal/cloud"
-	"github.com/Gentleman-Programming/engram/internal/cloud/chunkcodec"
-	"github.com/Gentleman-Programming/engram/internal/store"
-	engramsync "github.com/Gentleman-Programming/engram/internal/sync"
+	"github.com/Gentleman-Programming/engram/v2/internal/cloud"
+	"github.com/Gentleman-Programming/engram/v2/internal/cloud/chunkcodec"
+	"github.com/Gentleman-Programming/engram/v2/internal/store"
+	engramsync "github.com/Gentleman-Programming/engram/v2/internal/sync"
 	"github.com/jackc/pgx/v5/pgconn"
 	_ "github.com/jackc/pgx/v5/stdlib"
 )
@@ -22,6 +22,7 @@ import (
 type CloudStore struct {
 	db                     *sql.DB
 	dashboardAllowedScopes map[string]struct{}
+	dashboardAllowedAll    bool
 	dashboardReadModelMu   sync.RWMutex
 	dashboardReadModel     dashboardReadModel
 	dashboardReadModelOK   bool
@@ -65,9 +66,16 @@ func (cs *CloudStore) SetDashboardAllowedProjects(projects []string) {
 	if cs == nil {
 		return
 	}
+	cs.dashboardAllowedAll = false
 	cs.dashboardAllowedScopes = make(map[string]struct{})
 	for _, project := range projects {
 		project = strings.TrimSpace(project)
+		if project == "*" {
+			cs.dashboardAllowedAll = true
+			cs.dashboardAllowedScopes = nil
+			cs.invalidateDashboardReadModel()
+			return
+		}
 		if project == "" {
 			continue
 		}
@@ -160,7 +168,7 @@ func (cs *CloudStore) ReadManifest(ctx context.Context, project string) (*engram
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("cloudstore: iterate manifest: %w", err)
 	}
-	return &engramsync.Manifest{Version: 1, Chunks: toManifestEntries(manifestRows)}, nil
+	return &engramsync.Manifest{Version: 2, Chunks: toManifestEntries(manifestRows)}, nil
 }
 
 type manifestRow struct {
@@ -348,7 +356,7 @@ func (cs *CloudStore) indexChunkSessionsWith(ctx context.Context, execer chunkSe
 
 func materializedChunkMutations(project string, chunk engramsync.ChunkData) ([]MutationEntry, error) {
 	project = strings.TrimSpace(project)
-	entries := make([]MutationEntry, 0, len(chunk.Sessions)+len(chunk.Observations)+len(chunk.Prompts))
+	entries := make([]MutationEntry, 0, len(chunk.Sessions)+len(chunk.Observations)+len(chunk.Prompts)+len(chunk.Mutations))
 
 	for i, session := range chunk.Sessions {
 		entityKey := strings.TrimSpace(session.ID)
@@ -386,7 +394,58 @@ func materializedChunkMutations(project string, chunk engramsync.ChunkData) ([]M
 		entries = append(entries, MutationEntry{Project: project, Entity: store.SyncEntityPrompt, EntityKey: entityKey, Op: store.SyncOpUpsert, Payload: payload})
 	}
 
+	// Relations travel only as relation-entity entries in chunk.Mutations — there is no
+	// typed collection for them like Sessions/Observations/Prompts — so materialize them
+	// here to mirror the mutation-push path (#379).
+	//
+	// Session/observation/prompt UPSERTS are already materialized from the typed
+	// collections above, so they are skipped to avoid duplicate cloud_mutations rows.
+	// Their DELETES are not, and must be materialized here (#837): a hard-deleted row is
+	// gone locally, so it cannot ride in a typed collection at all, and a soft-deleted one
+	// only rides as an upsert carrying deleted_at, which a cloud_mutations replay reads as
+	// still present. Appending the delete after the typed entries gives it the higher seq,
+	// so the tombstone wins on replay.
+	for i, mutation := range chunk.Mutations {
+		entity := strings.TrimSpace(mutation.Entity)
+		op := strings.TrimSpace(mutation.Op)
+		if op == "" {
+			op = store.SyncOpUpsert
+		}
+		if !materializableChunkMutation(entity, op) {
+			continue
+		}
+		entityKey := strings.TrimSpace(mutation.EntityKey)
+		if entityKey == "" {
+			return nil, fmt.Errorf("cloudstore: materialize chunk: mutations[%d].entity_key is required for %s", i, entity)
+		}
+		payload := json.RawMessage(strings.TrimSpace(mutation.Payload))
+		if len(payload) == 0 {
+			payload = json.RawMessage("{}")
+		}
+		if entity == store.SyncEntityRelation {
+			if field, ok := chunkcodec.ValidateRelationPayload(payload); !ok {
+				return nil, fmt.Errorf("cloudstore: materialize chunk: mutations[%d].payload.%s is required for relation", i, field)
+			}
+		}
+		entries = append(entries, MutationEntry{Project: project, Entity: entity, EntityKey: entityKey, Op: op, Payload: payload})
+	}
+
 	return entries, nil
+}
+
+// materializableChunkMutation reports whether a chunk.Mutations entry still needs a
+// cloud_mutations row after the typed collections have been materialized.
+func materializableChunkMutation(entity, op string) bool {
+	switch entity {
+	case store.SyncEntityRelation:
+		// Relations have no typed collection, so every relation entry materializes.
+		return true
+	case store.SyncEntitySession, store.SyncEntityObservation, store.SyncEntityPrompt:
+		// Upserts already came from the typed collections; only tombstones are missing.
+		return op == store.SyncOpDelete
+	default:
+		return false
+	}
 }
 
 func insertMaterializedMutations(ctx context.Context, tx *sql.Tx, entries []MutationEntry) error {
@@ -529,6 +588,61 @@ func (cs *CloudStore) migrate(ctx context.Context) error {
 			password_hash TEXT NOT NULL DEFAULT '',
 			created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 		)`,
+		`CREATE TABLE IF NOT EXISTS cloud_principals (
+			id BIGSERIAL PRIMARY KEY,
+			kind TEXT NOT NULL CHECK (kind IN ('human', 'service_account')),
+			display_name TEXT NOT NULL,
+			role TEXT NOT NULL DEFAULT 'member' CHECK (role IN ('admin', 'member')),
+			enabled BOOLEAN NOT NULL DEFAULT TRUE,
+			created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+			updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+		)`,
+		`CREATE INDEX IF NOT EXISTS idx_cloud_principals_kind ON cloud_principals(kind)`,
+		`CREATE INDEX IF NOT EXISTS idx_cloud_principals_role ON cloud_principals(role)`,
+		`CREATE INDEX IF NOT EXISTS idx_cloud_principals_enabled ON cloud_principals(enabled)`,
+		`CREATE TABLE IF NOT EXISTS cloud_human_users (
+			principal_id BIGINT PRIMARY KEY REFERENCES cloud_principals(id) ON DELETE CASCADE,
+			username TEXT UNIQUE NOT NULL,
+			email TEXT UNIQUE,
+			created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+		)`,
+		`CREATE TABLE IF NOT EXISTS cloud_principal_tokens (
+			id BIGSERIAL PRIMARY KEY,
+			principal_id BIGINT NOT NULL REFERENCES cloud_principals(id) ON DELETE CASCADE,
+			token_prefix TEXT NOT NULL,
+			token_hash TEXT NOT NULL UNIQUE,
+			name TEXT NOT NULL DEFAULT '',
+			created_by_principal_id BIGINT REFERENCES cloud_principals(id),
+			created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+			last_used_at TIMESTAMPTZ,
+			revoked_at TIMESTAMPTZ,
+			revoked_by_principal_id BIGINT REFERENCES cloud_principals(id),
+			revocation_reason TEXT
+		)`,
+		`CREATE INDEX IF NOT EXISTS idx_cloud_principal_tokens_prefix ON cloud_principal_tokens(token_prefix)`,
+		`CREATE INDEX IF NOT EXISTS idx_cloud_principal_tokens_principal_revoked ON cloud_principal_tokens(principal_id, revoked_at)`,
+		`CREATE TABLE IF NOT EXISTS cloud_project_grants (
+			principal_id BIGINT NOT NULL REFERENCES cloud_principals(id) ON DELETE CASCADE,
+			project TEXT NOT NULL,
+			granted_by_principal_id BIGINT REFERENCES cloud_principals(id),
+			created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+			PRIMARY KEY (principal_id, project)
+		)`,
+		`CREATE TABLE IF NOT EXISTS cloud_auth_audit_log (
+			id BIGSERIAL PRIMARY KEY,
+			occurred_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+			actor_principal_id BIGINT REFERENCES cloud_principals(id),
+			actor_source TEXT NOT NULL,
+			target_principal_id BIGINT REFERENCES cloud_principals(id),
+			project TEXT,
+			action TEXT NOT NULL,
+			outcome TEXT NOT NULL,
+			reason_code TEXT,
+			metadata JSONB
+		)`,
+		`CREATE INDEX IF NOT EXISTS idx_cloud_auth_audit_log_occurred_at ON cloud_auth_audit_log(occurred_at DESC)`,
+		`CREATE INDEX IF NOT EXISTS idx_cloud_auth_audit_log_actor ON cloud_auth_audit_log(actor_principal_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_cloud_auth_audit_log_action ON cloud_auth_audit_log(action)`,
 		`CREATE TABLE IF NOT EXISTS cloud_chunks (
 			project_name TEXT NOT NULL DEFAULT 'default',
 			chunk_id TEXT NOT NULL,
@@ -689,7 +803,24 @@ type MutationEntry struct {
 	EntityKey string          `json:"entity_key"`
 	Op        string          `json:"op"`
 	Payload   json.RawMessage `json:"payload"`
+	CreatedBy string          `json:"-"`
 }
+
+// MutationBatchEntryError identifies the entry that caused an atomic mutation
+// batch insert to fail. Its identity fields are bounded and escaped because they
+// may originate from a client request.
+type MutationBatchEntryError struct {
+	BatchIndex int
+	Entity     string
+	EntityKey  string
+	Err        error
+}
+
+func (e *MutationBatchEntryError) Error() string {
+	return fmt.Sprintf("cloudstore: mutation batch entry rejected: reason=mutation_insert_rejected batch_index=%d entity=%.64q entity_key=%.64q", e.BatchIndex, e.Entity, e.EntityKey)
+}
+
+func (e *MutationBatchEntryError) Unwrap() error { return e.Err }
 
 // StoredMutation mirrors cloudserver.StoredMutation to avoid a circular import.
 type StoredMutation struct {
@@ -740,7 +871,7 @@ func (cs *CloudStore) InsertMutationBatch(ctx context.Context, batch []MutationE
 	}()
 
 	seqs := make([]int64, 0, len(batch))
-	for _, entry := range batch {
+	for batchIndex, entry := range batch {
 		project := strings.TrimSpace(entry.Project)
 		entity := strings.TrimSpace(entry.Entity)
 		entityKey := strings.TrimSpace(entry.EntityKey)
@@ -757,16 +888,25 @@ func (cs *CloudStore) InsertMutationBatch(ctx context.Context, batch []MutationE
 			project, entity, entityKey, op, payload,
 		).Scan(&seq)
 		if err != nil {
-			return nil, fmt.Errorf("cloudstore: insert mutation: %w", err)
+			return nil, &MutationBatchEntryError{
+				BatchIndex: batchIndex,
+				Entity:     entity,
+				EntityKey:  entityKey,
+				Err:        err,
+			}
 		}
 		seqs = append(seqs, seq)
 	}
 	for _, chunk := range chunks {
+		createdBy := strings.TrimSpace(chunk.createdBy)
+		if createdBy == "" {
+			createdBy = "unknown"
+		}
 		if _, err := tx.ExecContext(ctx, `
 			INSERT INTO cloud_chunks (project_name, chunk_id, created_by, payload, sessions_count, observations_count, prompts_count)
 			VALUES ($1, $2, $3, $4, $5, $6, $7)
 			ON CONFLICT (project_name, chunk_id) DO NOTHING`,
-			chunk.project, chunk.id, "mutation-push", chunk.payload, chunk.counts.sessions, chunk.counts.observations, chunk.counts.prompts,
+			chunk.project, chunk.id, createdBy, chunk.payload, chunk.counts.sessions, chunk.counts.observations, chunk.counts.prompts,
 		); err != nil {
 			return nil, fmt.Errorf("cloudstore: materialize mutation batch chunk: %w", err)
 		}
@@ -927,10 +1067,11 @@ func (cs *CloudStore) existingChunkMutationSignatures(ctx context.Context, proje
 }
 
 type materializedMutationChunk struct {
-	project string
-	id      string
-	payload []byte
-	counts  chunkSummary
+	project   string
+	id        string
+	createdBy string
+	payload   []byte
+	counts    chunkSummary
 }
 
 func materializedMutationBatchChunks(batch []MutationEntry) ([]materializedMutationChunk, error) {
@@ -959,7 +1100,13 @@ func materializedMutationBatchChunks(batch []MutationEntry) ([]materializedMutat
 		if len(payload) == 0 {
 			continue
 		}
-		chunks = append(chunks, materializedMutationChunk{project: project, id: chunkIDFromPayload(payload), payload: payload, counts: counts})
+		chunks = append(chunks, materializedMutationChunk{
+			project:   project,
+			id:        chunkIDFromPayload(payload),
+			createdBy: strings.TrimSpace(groups[project][0].CreatedBy),
+			payload:   payload,
+			counts:    counts,
+		})
 	}
 	return chunks, nil
 }
