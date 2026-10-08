@@ -1,32 +1,37 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
-	"github.com/Gentleman-Programming/engram/v2/internal/cloud"
-	"github.com/Gentleman-Programming/engram/v2/internal/cloud/autosync"
-	"github.com/Gentleman-Programming/engram/v2/internal/cloud/constants"
-	"github.com/Gentleman-Programming/engram/v2/internal/cloud/remote"
-	"github.com/Gentleman-Programming/engram/v2/internal/mcp"
-	engramsrv "github.com/Gentleman-Programming/engram/v2/internal/server"
-	"github.com/Gentleman-Programming/engram/v2/internal/setup"
-	"github.com/Gentleman-Programming/engram/v2/internal/store"
-	engramsync "github.com/Gentleman-Programming/engram/v2/internal/sync"
-	"github.com/Gentleman-Programming/engram/v2/internal/tui"
-	versioncheck "github.com/Gentleman-Programming/engram/v2/internal/version"
+	"github.com/Gentleman-Programming/engram/v3/internal/cloud"
+	"github.com/Gentleman-Programming/engram/v3/internal/cloud/autosync"
+	"github.com/Gentleman-Programming/engram/v3/internal/cloud/constants"
+	"github.com/Gentleman-Programming/engram/v3/internal/cloud/remote"
+	"github.com/Gentleman-Programming/engram/v3/internal/mcp"
+	engramsrv "github.com/Gentleman-Programming/engram/v3/internal/server"
+	"github.com/Gentleman-Programming/engram/v3/internal/setup"
+	"github.com/Gentleman-Programming/engram/v3/internal/store"
+	engramsync "github.com/Gentleman-Programming/engram/v3/internal/sync"
+	"github.com/Gentleman-Programming/engram/v3/internal/tui"
+	versioncheck "github.com/Gentleman-Programming/engram/v3/internal/version"
 
 	tea "github.com/charmbracelet/bubbletea"
 	mcpserver "github.com/mark3labs/mcp-go/server"
@@ -127,6 +132,108 @@ func stubExitWithPanic(t *testing.T) {
 	old := exitFunc
 	exitFunc = func(code int) { panic(exitCode(code)) }
 	t.Cleanup(func() { exitFunc = old })
+}
+
+func TestMainDataDirEnvBlankUsesDefault(t *testing.T) {
+	stubExitWithPanic(t)
+
+	oldStoreDefaultConfig := storeDefaultConfig
+	t.Cleanup(func() { storeDefaultConfig = oldStoreDefaultConfig })
+
+	oldCheckForUpdates := checkForUpdates
+	checkForUpdates = func(string) versioncheck.CheckResult { return versioncheck.CheckResult{} }
+	t.Cleanup(func() { checkForUpdates = oldCheckForUpdates })
+
+	cwd := t.TempDir()
+	withCwd(t, cwd)
+
+	explicitDataDir := " explicit-data-dir "
+	if runtime.GOOS == "windows" {
+		// Windows does not preserve trailing spaces in directory names.
+		explicitDataDir = " explicit-data-dir"
+	}
+
+	tests := []struct {
+		name          string
+		unsetEnv      bool
+		envValue      string
+		createDataDir bool
+		wantDataDir   func(defaultDir string) string
+	}{
+		{
+			name:        "absent uses default",
+			unsetEnv:    true,
+			wantDataDir: func(defaultDir string) string { return defaultDir },
+		},
+		{
+			name:        "empty uses default",
+			envValue:    "",
+			wantDataDir: func(defaultDir string) string { return defaultDir },
+		},
+		{
+			name:        "whitespace only uses default",
+			envValue:    " \t\n ",
+			wantDataDir: func(defaultDir string) string { return defaultDir },
+		},
+		{
+			name:          "explicit path is preserved",
+			envValue:      explicitDataDir,
+			createDataDir: true,
+			wantDataDir:   func(string) string { return filepath.Join(cwd, explicitDataDir) },
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			defaultDir := filepath.Join(t.TempDir(), "default")
+			storeDefaultConfig = func() (store.Config, error) {
+				return store.Config{DataDir: defaultDir}, nil
+			}
+
+			if tc.unsetEnv {
+				previous, wasSet := os.LookupEnv("ENGRAM_DATA_DIR")
+				if err := os.Unsetenv("ENGRAM_DATA_DIR"); err != nil {
+					t.Fatalf("unset ENGRAM_DATA_DIR: %v", err)
+				}
+				t.Cleanup(func() {
+					if wasSet {
+						_ = os.Setenv("ENGRAM_DATA_DIR", previous)
+						return
+					}
+					_ = os.Unsetenv("ENGRAM_DATA_DIR")
+				})
+			} else {
+				t.Setenv("ENGRAM_DATA_DIR", tc.envValue)
+			}
+
+			wantDataDir := tc.wantDataDir(defaultDir)
+			if tc.createDataDir {
+				if err := os.MkdirAll(wantDataDir, 0o755); err != nil {
+					t.Fatalf("create explicit data directory: %v", err)
+				}
+			}
+
+			withArgs(t, "engram", "instance-id")
+			stdout, stderr, recovered := captureOutputAndRecover(t, main)
+			if recovered != nil || stderr != "" {
+				t.Fatalf("instance-id should succeed, panic=%v stderr=%q", recovered, stderr)
+			}
+
+			id := strings.TrimSpace(stdout)
+			if len(id) != 32 {
+				t.Fatalf("instance ID length = %d, want 32: %q", len(id), id)
+			}
+			for _, char := range id {
+				if char < '0' || char > '9' && char < 'a' || char > 'f' {
+					t.Fatalf("instance ID = %q, want lowercase hex", id)
+				}
+			}
+
+			if _, err := os.Stat(filepath.Join(wantDataDir, ".instance-id")); err != nil {
+				t.Fatalf("instance ID file in expected data directory: %v", err)
+			}
+		})
+	}
 }
 
 func stubRuntimeHooks(t *testing.T) {
@@ -263,32 +370,31 @@ func TestCmdServeWiresBuildVersionIntoHealth(t *testing.T) {
 	version = buildVersion
 	t.Cleanup(func() { version = oldVersion })
 
-	var captured *engramsrv.Server
-	newHTTPServer = func(s *store.Store, port int) *engramsrv.Server {
-		captured = engramsrv.New(s, port)
-		return captured
+	checkedHealth := false
+	startHTTP = func(srv *engramsrv.Server) error {
+		req := httptest.NewRequest(http.MethodGet, "/health", nil)
+		res := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(res, req)
+
+		if res.Code != http.StatusOK {
+			t.Fatalf("health status=%d want=%d", res.Code, http.StatusOK)
+		}
+		var health struct {
+			Version string `json:"version"`
+		}
+		if err := json.NewDecoder(res.Body).Decode(&health); err != nil {
+			t.Fatalf("decode health response: %v", err)
+		}
+		if health.Version != buildVersion {
+			t.Fatalf("health version=%q want=%q", health.Version, buildVersion)
+		}
+		checkedHealth = true
+		return nil
 	}
 
 	cmdServe(cfg)
-	if captured == nil {
-		t.Fatal("cmdServe did not create an HTTP server")
-	}
-
-	req := httptest.NewRequest(http.MethodGet, "/health", nil)
-	res := httptest.NewRecorder()
-	captured.Handler().ServeHTTP(res, req)
-
-	if res.Code != http.StatusOK {
-		t.Fatalf("health status=%d want=%d", res.Code, http.StatusOK)
-	}
-	var health struct {
-		Version string `json:"version"`
-	}
-	if err := json.NewDecoder(res.Body).Decode(&health); err != nil {
-		t.Fatalf("decode health response: %v", err)
-	}
-	if health.Version != buildVersion {
-		t.Fatalf("health version=%q want=%q", health.Version, buildVersion)
+	if !checkedHealth {
+		t.Fatal("cmdServe did not start the HTTP server")
 	}
 }
 
@@ -339,7 +445,9 @@ func TestCmdServeParsesPortAndErrors(t *testing.T) {
 			}
 
 			_, stderr, recovered := captureOutputAndRecover(t, func() {
-				cmdServe(cfg)
+				if err := cmdServe(cfg); err != nil {
+					fatal(err)
+				}
 			})
 
 			if seenPort != tc.wantPort {
@@ -503,6 +611,310 @@ func TestCmdServeStartsWithoutAutosync(t *testing.T) {
 // BR2-3: Stubs newAutosyncManager with a fully deterministic fake that has no
 // goroutines, no WaitGroup, and no real network calls — eliminating the racy
 // wg.Add/wg.Wait interleave that occurred when using the real *autosync.Manager.
+func TestCmdServeGenerationChangeStopsAutosyncAndReturnsTerminalError(t *testing.T) {
+	run, ok := any(cmdServe).(func(store.Config) error)
+	if !ok {
+		t.Fatal("cmdServe cannot return a terminal cause after cleanup")
+	}
+	stubRuntimeHooks(t)
+	withArgs(t, "engram", "serve")
+	t.Setenv("ENGRAM_SOCKET", "")
+	t.Setenv("ENGRAM_CLOUD_AUTOSYNC", "1")
+	t.Setenv("ENGRAM_CLOUD_TOKEN", "test-token")
+	t.Setenv("ENGRAM_CLOUD_SERVER", "https://localhost:9999")
+	oldManager := newAutosyncManager
+	t.Cleanup(func() { newAutosyncManager = oldManager })
+	var stopped atomic.Int32
+	ctxSeen := make(chan context.Context, 1)
+	newAutosyncManager = func(*store.Store, autosync.CloudTransport, autosync.Config) startableAutosyncManager {
+		return &fakeStartableManager{runFn: func(ctx context.Context) { ctxSeen <- ctx }, stopFn: func() { stopped.Add(1) }}
+	}
+	oldNotify := serveGenerationInvalidated
+	t.Cleanup(func() { serveGenerationInvalidated = oldNotify })
+	notification := make(chan struct{}, 1)
+	serveGenerationInvalidated = func(*engramsrv.Server) <-chan struct{} { return notification }
+	startHTTP = func(*engramsrv.Server) error { notification <- struct{}{}; return nil }
+	var diagnostic bytes.Buffer
+	oldLog := log.Writer()
+	log.SetOutput(&diagnostic)
+	t.Cleanup(func() { log.SetOutput(oldLog) })
+	cfg := testConfig(t)
+	var opened *store.Store
+	storeNew = func(cfg store.Config) (*store.Store, error) {
+		var err error
+		opened, err = store.New(cfg)
+		return opened, err
+	}
+	err := run(cfg)
+	if _, err := opened.Stats(); err == nil {
+		t.Fatal("store not closed before return")
+	}
+	const message = "[engram] database generation changed; stopping server; restart Engram"
+	if strings.Count(diagnostic.String(), message) != 1 || strings.Contains(diagnostic.String(), cfg.DataDir) {
+		t.Fatalf("unsafe or duplicate diagnostic: %q", diagnostic.String())
+	}
+	if !errors.Is(err, store.ErrDatabaseGenerationChanged) {
+		t.Fatalf("terminal cause = %v", err)
+	}
+	if stopped.Load() != 1 {
+		t.Fatalf("stop calls = %d", stopped.Load())
+	}
+	select {
+	case <-(<-ctxSeen).Done():
+	default:
+		t.Fatal("autosync context not canceled before return")
+	}
+}
+
+// This accessor seam proves owner consultation before store close, not a blocked
+// handler integration or real store invalidation. The notification stays empty.
+func TestCmdServeStickyGenerationWithoutNotification(t *testing.T) {
+	for _, trigger := range []string{"signal", "serve_error", "serve_nil"} {
+		for _, state := range []string{"sticky", "nil", "transient"} {
+			t.Run(trigger+"/"+state, func(t *testing.T) {
+				stubRuntimeHooks(t)
+				withArgs(t, "engram", "serve")
+				t.Setenv("ENGRAM_SOCKET", "")
+				t.Setenv("ENGRAM_CLOUD_AUTOSYNC", "1")
+				t.Setenv("ENGRAM_CLOUD_TOKEN", "test-token")
+				t.Setenv("ENGRAM_CLOUD_SERVER", "https://localhost:9999")
+				oldManager, oldGeneration := newAutosyncManager, serveGenerationInvalidated
+				oldAccessor, oldNotify, oldStop := serveGenerationError, notifySignals, stopSignals
+				t.Cleanup(func() {
+					newAutosyncManager, serveGenerationInvalidated = oldManager, oldGeneration
+					serveGenerationError, notifySignals, stopSignals = oldAccessor, oldNotify, oldStop
+				})
+				notification := make(chan struct{})
+				serveGenerationInvalidated = func(*engramsrv.Server) <-chan struct{} { return notification }
+				notifySignals = func(ch chan<- os.Signal, _ ...os.Signal) {
+					if trigger == "signal" {
+						ch <- syscall.SIGTERM
+					}
+				}
+				stopSignals = func(chan<- os.Signal) {}
+				var original error
+				if trigger == "serve_error" {
+					original = errors.New("serving loop failed")
+				}
+				release, serverDone := make(chan struct{}), make(chan struct{})
+				startHTTP = func(*engramsrv.Server) error {
+					defer close(serverDone)
+					if trigger == "signal" {
+						<-release
+					}
+					return original
+				}
+				var stopped, reads int
+				var observed error
+				newAutosyncManager = func(*store.Store, autosync.CloudTransport, autosync.Config) startableAutosyncManager {
+					return &fakeStartableManager{stopFn: func() {
+						stopped++
+						switch state {
+						case "sticky":
+							observed = fmt.Errorf("private fixture detail: %w", store.ErrDatabaseGenerationChanged)
+						case "transient":
+							observed = errors.New("private transient fixture detail")
+						}
+						close(release)
+					}}
+				}
+				serveGenerationError = func(s *store.Store) error {
+					reads++
+					if stopped != 1 {
+						t.Fatal("sticky accessor consulted before background cleanup")
+					}
+					if _, err := s.Stats(); err != nil {
+						t.Fatalf("store closed before sticky accessor: %v", err)
+					}
+					return observed
+				}
+				var diagnostic bytes.Buffer
+				oldLog := log.Writer()
+				log.SetOutput(&diagnostic)
+				t.Cleanup(func() { log.SetOutput(oldLog) })
+				var opened *store.Store
+				storeNew = func(cfg store.Config) (*store.Store, error) {
+					var err error
+					opened, err = store.New(cfg)
+					return opened, err
+				}
+				err := cmdServe(testConfig(t))
+				<-serverDone
+				if _, err := opened.Stats(); err == nil {
+					t.Fatal("store not closed before return")
+				}
+				want, count := original, 0
+				if state == "sticky" {
+					want, count = store.ErrDatabaseGenerationChanged, 1
+				}
+				if err != want {
+					t.Fatalf("terminal cause = %v, want %v", err, want)
+				}
+				if reads != 1 || stopped != 1 {
+					t.Fatalf("accessor reads = %d, Stop calls = %d, want 1 each", reads, stopped)
+				}
+				const message = "[engram] database generation changed; stopping server; restart Engram"
+				if strings.Count(diagnostic.String(), message) != count || strings.Contains(diagnostic.String(), "private") {
+					t.Fatalf("diagnostic = %q, want %d privacy-safe generation messages", diagnostic.String(), count)
+				}
+			})
+		}
+	}
+}
+
+func TestCmdServeResultShutdownGenerationPrecedence(t *testing.T) {
+	for _, generation := range []bool{false, true} {
+		t.Run(fmt.Sprintf("late_generation=%t", generation), func(t *testing.T) {
+			stubRuntimeHooks(t)
+			withArgs(t, "engram", "serve")
+			t.Setenv("ENGRAM_SOCKET", "")
+			t.Setenv("ENGRAM_CLOUD_AUTOSYNC", "1")
+			t.Setenv("ENGRAM_CLOUD_TOKEN", "test-token")
+			t.Setenv("ENGRAM_CLOUD_SERVER", "https://localhost:9999")
+			oldManager, oldGeneration := newAutosyncManager, serveGenerationInvalidated
+			oldNotify, oldStop := notifySignals, stopSignals
+			t.Cleanup(func() {
+				newAutosyncManager, serveGenerationInvalidated = oldManager, oldGeneration
+				notifySignals, stopSignals = oldNotify, oldStop
+			})
+			notification := make(chan struct{}, 1)
+			serveGenerationInvalidated = func(*engramsrv.Server) <-chan struct{} { return notification }
+			notifySignals = func(chan<- os.Signal, ...os.Signal) {}
+			stopSignals = func(chan<- os.Signal) {}
+			serveErr := errors.New("serving loop failed")
+			startHTTP = func(*engramsrv.Server) error { return serveErr }
+			ctxSeen := make(chan context.Context, 1)
+			var stopped int
+			newAutosyncManager = func(*store.Store, autosync.CloudTransport, autosync.Config) startableAutosyncManager {
+				return &fakeStartableManager{
+					runFn: func(ctx context.Context) { ctxSeen <- ctx },
+					stopFn: func() {
+						stopped++
+						// Only serveResult is ready; invalidation arrives during cleanup.
+						if generation {
+							notification <- struct{}{}
+						}
+					},
+				}
+			}
+			cfg := testConfig(t)
+			var opened *store.Store
+			storeNew = func(cfg store.Config) (*store.Store, error) {
+				var err error
+				opened, err = store.New(cfg)
+				return opened, err
+			}
+			var diagnostic bytes.Buffer
+			oldLog := log.Writer()
+			log.SetOutput(&diagnostic)
+			t.Cleanup(func() { log.SetOutput(oldLog) })
+			err := cmdServe(cfg)
+			if stopped != 1 {
+				t.Fatalf("Stop calls = %d, want 1", stopped)
+			}
+			select {
+			case <-(<-ctxSeen).Done():
+			default:
+				t.Fatal("background context not canceled before return")
+			}
+			if _, err := opened.Stats(); err == nil {
+				t.Fatal("store not closed before return")
+			}
+			wantErr := serveErr
+			wantDiagnostics := 0
+			if generation {
+				wantErr = store.ErrDatabaseGenerationChanged
+				wantDiagnostics = 1
+			}
+			if !errors.Is(err, wantErr) {
+				t.Fatalf("terminal cause = %v, want %v", err, wantErr)
+			}
+			const message = "[engram] database generation changed; stopping server; restart Engram"
+			if strings.Count(diagnostic.String(), message) != wantDiagnostics {
+				t.Fatalf("diagnostic = %q, want count %d", diagnostic.String(), wantDiagnostics)
+			}
+		})
+	}
+}
+
+func TestCmdServeSignalShutdownGenerationPrecedence(t *testing.T) {
+	for _, generation := range []bool{false, true} {
+		t.Run(fmt.Sprintf("late_generation=%t", generation), func(t *testing.T) {
+			stubRuntimeHooks(t)
+			withArgs(t, "engram", "serve")
+			t.Setenv("ENGRAM_SOCKET", "")
+			t.Setenv("ENGRAM_CLOUD_AUTOSYNC", "1")
+			t.Setenv("ENGRAM_CLOUD_TOKEN", "test-token")
+			t.Setenv("ENGRAM_CLOUD_SERVER", "https://localhost:9999")
+			oldManager, oldGeneration := newAutosyncManager, serveGenerationInvalidated
+			oldNotify, oldStop := notifySignals, stopSignals
+			t.Cleanup(func() {
+				newAutosyncManager, serveGenerationInvalidated = oldManager, oldGeneration
+				notifySignals, stopSignals = oldNotify, oldStop
+			})
+			notification := make(chan struct{}, 1)
+			serveGenerationInvalidated = func(*engramsrv.Server) <-chan struct{} { return notification }
+			notifySignals = func(ch chan<- os.Signal, _ ...os.Signal) { ch <- syscall.SIGTERM }
+			stopSignals = func(chan<- os.Signal) {}
+			release, serverDone := make(chan struct{}), make(chan struct{})
+			startHTTP = func(*engramsrv.Server) error { defer close(serverDone); <-release; return nil }
+			ctxSeen := make(chan context.Context, 1)
+			var stopped atomic.Int32
+			newAutosyncManager = func(*store.Store, autosync.CloudTransport, autosync.Config) startableAutosyncManager {
+				return &fakeStartableManager{
+					runFn: func(ctx context.Context) { ctxSeen <- ctx },
+					stopFn: func() {
+						stopped.Add(1)
+						// Only signal selection can reach Stop: both other select cases remain blocked.
+						if generation {
+							notification <- struct{}{}
+						}
+						close(release)
+					},
+				}
+			}
+			cfg := testConfig(t)
+			var opened *store.Store
+			storeNew = func(cfg store.Config) (*store.Store, error) {
+				var err error
+				opened, err = store.New(cfg)
+				return opened, err
+			}
+			var diagnostic bytes.Buffer
+			oldLog := log.Writer()
+			log.SetOutput(&diagnostic)
+			t.Cleanup(func() { log.SetOutput(oldLog) })
+			err := cmdServe(cfg)
+			<-serverDone
+			if stopped.Load() != 1 {
+				t.Fatalf("Stop calls = %d, want 1", stopped.Load())
+			}
+			select {
+			case <-(<-ctxSeen).Done():
+			default:
+				t.Fatal("background context not canceled")
+			}
+			if _, err := opened.Stats(); err == nil {
+				t.Fatal("store not closed before return")
+			}
+			if generation && !errors.Is(err, store.ErrDatabaseGenerationChanged) {
+				t.Fatalf("late generation terminal cause = %v, want ErrDatabaseGenerationChanged", err)
+			}
+			if !generation && err != nil {
+				t.Fatalf("signal-only terminal cause = %v, want nil", err)
+			}
+			wantDiagnostics := 0
+			if generation {
+				wantDiagnostics = 1
+			}
+			const message = "[engram] database generation changed; stopping server; restart Engram"
+			if strings.Count(diagnostic.String(), message) != wantDiagnostics || strings.Contains(diagnostic.String(), cfg.DataDir) {
+				t.Fatalf("unsafe or duplicate diagnostic: %q", diagnostic.String())
+			}
+		})
+	}
+}
+
 func TestTryStartAutosyncReturnsStopFn(t *testing.T) {
 	cfg := testConfig(t)
 	t.Setenv("ENGRAM_CLOUD_AUTOSYNC", "1")
@@ -744,6 +1156,7 @@ func TestUpdateChecksSkipCriticalStartupCommands(t *testing.T) {
 		{name: "help short", args: []string{"-h"}},
 		{name: "help long", args: []string{"--help"}},
 		{name: "tui", args: []string{"tui"}},
+		{name: "doctor", args: []string{"doctor"}},
 		{name: "regular command", args: []string{"search", "query"}, want: true},
 	}
 
@@ -1079,6 +1492,75 @@ func TestCmdCloudUpgradeDoctorRequiresProjectAndIsDeterministic(t *testing.T) {
 			t.Fatalf("bootstrap must capture enrollment before legacy diagnosis: state=%+v err=%v", state, err)
 		}
 	})
+}
+
+func TestCmdCloudUpgradeDoctorScopesPolicyToProject(t *testing.T) {
+	for _, denied := range []bool{false, true} {
+		t.Run(fmt.Sprintf("selected project denied=%t", denied), func(t *testing.T) {
+			stubExitWithPanic(t)
+			stubRuntimeHooks(t)
+			cfg := testConfig(t)
+			if err := saveCloudConfig(cfg, &cloudConfig{ServerURL: "https://cloud.example.test"}); err != nil {
+				t.Fatal(err)
+			}
+			s, err := store.New(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				if err := s.Close(); err != nil {
+					t.Errorf("close store: %v", err)
+				}
+			})
+			for _, project := range []string{"project-a", "project-b"} {
+				if err := s.EnrollProject(project); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := s.MarkSyncHealthy("cloud:project-a"); err != nil {
+				t.Fatal(err)
+			}
+			for _, target := range []string{"cloud:project-b", constants.TargetKeyCloud} {
+				if err := s.MarkSyncBlocked(target, constants.ReasonPolicyForbidden, "project-b denied"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if denied {
+				if err := s.MarkSyncBlocked("cloud:project-a", constants.ReasonPolicyForbidden, "project-a denied"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := s.SaveCloudUpgradeState(store.CloudUpgradeState{Project: "project-a", Stage: store.UpgradeStageBootstrapVerified}); err != nil {
+				t.Fatal(err)
+			}
+
+			withArgs(t, "engram", "cloud", "upgrade", "doctor", "--project", "project-a")
+			stdout, stderr, recovered := captureOutputAndRecover(t, func() { cmdCloud(cfg) })
+			if recovered != nil || stderr != "" {
+				t.Fatalf("doctor must succeed: recovered=%v stderr=%q", recovered, stderr)
+			}
+			want := "project: project-a\nstatus: ready\nclass: ready\nreason_code: upgrade_ready\nmessage: project \"project-a\" is ready for cloud bootstrap\n"
+			wantStage, wantClass, wantCode := store.UpgradeStageDoctorReady, "ready", "upgrade_ready"
+			if denied {
+				want = "project: project-a\nstatus: blocked\nclass: policy\nreason_code: policy_forbidden\nmessage: project \"project-a\" is blocked by organization policy\n"
+				wantStage, wantClass, wantCode = store.UpgradeStageDoctorBlocked, "policy", constants.ReasonPolicyForbidden
+			}
+			if stdout != want {
+				t.Fatalf("doctor output: got %q, want %q", stdout, want)
+			}
+			// Read persisted results through the public CLI, not the underlying tables.
+			withArgs(t, "engram", "cloud", "upgrade", "status", "--project", "project-a")
+			stdout, stderr, recovered = captureOutputAndRecover(t, func() { cmdCloud(cfg) })
+			if recovered != nil || stderr != "" {
+				t.Fatalf("status must succeed: recovered=%v stderr=%q", recovered, stderr)
+			}
+			for _, field := range []string{"stage: " + wantStage, "class: " + wantClass, "reason_code: " + wantCode} {
+				if !strings.Contains(stdout, field+"\n") {
+					t.Fatalf("status missing %q: %q", field, stdout)
+				}
+			}
+		})
+	}
 }
 
 func TestCmdSyncCloudPreflightsLegacyMutationPayloads(t *testing.T) {
@@ -2735,7 +3217,11 @@ func TestCmdExportDefaultAndCmdImportErrors(t *testing.T) {
 	mustSeedObservation(t, cfg, "s-exp-default", "proj", "note", "title", "content", "project")
 
 	withArgs(t, "engram", "export")
-	stdout, stderr, recovered := captureOutputAndRecover(t, func() { cmdExport(cfg) })
+	stdout, stderr, recovered := captureOutputAndRecover(t, func() {
+		if _, err := cmdExport(cfg); err != nil {
+			fatal(err)
+		}
+	})
 	if recovered != nil || stderr != "" {
 		t.Fatalf("export default should succeed, panic=%v stderr=%q", recovered, stderr)
 	}
@@ -2748,7 +3234,11 @@ func TestCmdExportDefaultAndCmdImportErrors(t *testing.T) {
 
 	badPath := filepath.Join(workDir, "missing", "out.json")
 	withArgs(t, "engram", "export", badPath)
-	_, stderr, recovered = captureOutputAndRecover(t, func() { cmdExport(cfg) })
+	_, stderr, recovered = captureOutputAndRecover(t, func() {
+		if _, err := cmdExport(cfg); err != nil {
+			fatal(err)
+		}
+	})
 	if _, ok := recovered.(exitCode); !ok || !strings.Contains(stderr, "out.json") {
 		t.Fatalf("expected export write fatal, panic=%v stderr=%q", recovered, stderr)
 	}
@@ -2833,7 +3323,11 @@ func TestStoreInitFailurePaths(t *testing.T) {
 	}
 
 	cmds := []func(store.Config){
-		cmdServe,
+		func(cfg store.Config) {
+			if err := cmdServe(cfg); err != nil {
+				fatal(err)
+			}
+		},
 		cmdMCP,
 		cmdTUI,
 		cmdSearch,
@@ -2841,7 +3335,11 @@ func TestStoreInitFailurePaths(t *testing.T) {
 		cmdTimeline,
 		cmdContext,
 		cmdStats,
-		cmdExport,
+		func(cfg store.Config) {
+			if _, err := cmdExport(cfg); err != nil {
+				fatal(err)
+			}
+		},
 		cmdImport,
 		cmdSync,
 	}
@@ -4094,15 +4592,28 @@ func TestCmdImportStoreImportFailure(t *testing.T) {
 }
 
 func TestCmdSearchAndSaveDanglingFlags(t *testing.T) {
+	stubExitWithPanic(t)
 	cfg := testConfig(t)
 
 	withArgs(t, "engram", "save", "dangling-title", "dangling-content", "--type")
+	_, stderr, recovered := captureOutputAndRecover(t, func() { cmdSave(cfg) })
+	if _, ok := recovered.(exitCode); !ok {
+		t.Fatalf("save with dangling flag panic = %v, want exitCode", recovered)
+	}
+	if !strings.Contains(stderr, "--type requires a value") {
+		t.Fatalf("save with dangling flag stderr = %q, want --type requires a value", stderr)
+	}
+	if _, err := os.Stat(filepath.Join(cfg.DataDir, "engram.db")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("save with dangling flag opened store or left state: %v", err)
+	}
+
+	withArgs(t, "engram", "save", "dangling-title", "dangling-content")
 	stdout, stderr, recovered := captureOutputAndRecover(t, func() { cmdSave(cfg) })
 	if recovered != nil || stderr != "" {
-		t.Fatalf("save with dangling flag failed, panic=%v stderr=%q", recovered, stderr)
+		t.Fatalf("valid save failed, panic=%v stderr=%q", recovered, stderr)
 	}
 	if !strings.Contains(stdout, "Memory saved:") {
-		t.Fatalf("unexpected save output: %q", stdout)
+		t.Fatalf("unexpected valid save output: %q", stdout)
 	}
 
 	withArgs(t, "engram", "search", "dangling-content", "--limit", "not-a-number", "--project")
@@ -4358,7 +4869,11 @@ func TestCommandErrorSeamsAndUncoveredBranches(t *testing.T) {
 		storeExport = func(*store.Store) (*store.ExportData, error) {
 			return nil, errors.New("forced export error")
 		}
-		_, stderr, recovered := captureOutputAndRecover(t, func() { cmdExport(cfg) })
+		_, stderr, recovered := captureOutputAndRecover(t, func() {
+			if _, err := cmdExport(cfg); err != nil {
+				fatal(err)
+			}
+		})
 		assertFatal(t, stderr, recovered, "forced export error")
 	})
 
@@ -4368,7 +4883,11 @@ func TestCommandErrorSeamsAndUncoveredBranches(t *testing.T) {
 		jsonMarshalIndent = func(any, string, string) ([]byte, error) {
 			return nil, errors.New("forced marshal error")
 		}
-		_, stderr, recovered := captureOutputAndRecover(t, func() { cmdExport(cfg) })
+		_, stderr, recovered := captureOutputAndRecover(t, func() {
+			if _, err := cmdExport(cfg); err != nil {
+				fatal(err)
+			}
+		})
 		assertFatal(t, stderr, recovered, "forced marshal error")
 	})
 
@@ -4872,5 +5391,86 @@ func TestCmdSyncCloudNoOpImportRendersInitialAndFinalProgress(t *testing.T) {
 	}
 	if strings.LastIndex(stdout, "Cloud import progress:") > strings.Index(stdout, "No new chunks to import.") {
 		t.Fatalf("final no-op progress must precede the existing summary: %q", stdout)
+	}
+}
+
+// TestCmdSyncCloudImportPrintsSkippedRelationWarnings verifies that relation
+// upserts skipped for permanently missing endpoints surface as visible CLI
+// warnings (issue #1135) instead of dying silently in the deferred queue, on
+// both the imported-chunks path and the no-new-chunks path.
+func TestCmdSyncCloudImportPrintsSkippedRelationWarnings(t *testing.T) {
+	stubExitWithPanic(t)
+	stubRuntimeHooks(t)
+
+	originalSyncImport := syncImport
+	originalSyncImportWithProgress := syncImportWithProgress
+	originalSyncStatus := syncStatus
+	t.Cleanup(func() {
+		syncImport = originalSyncImport
+		syncImportWithProgress = originalSyncImportWithProgress
+		syncStatus = originalSyncStatus
+	})
+
+	workDir := t.TempDir()
+	withCwd(t, workDir)
+	cfg := testConfig(t)
+
+	t.Setenv("ENGRAM_CLOUD_SERVER", "https://cloud.example.test")
+	t.Setenv("ENGRAM_CLOUD_TOKEN", "token-abc")
+
+	s, err := store.New(cfg)
+	if err != nil {
+		t.Fatalf("store.New: %v", err)
+	}
+	if err := s.EnrollProject("proj-a"); err != nil {
+		_ = s.Close()
+		t.Fatalf("enroll project: %v", err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatalf("close store: %v", err)
+	}
+
+	cases := []struct {
+		name   string
+		result *engramsync.ImportResult
+	}{
+		{
+			name: "imported chunks",
+			result: &engramsync.ImportResult{
+				ChunksImported:       1,
+				SessionsImported:     1,
+				ObservationsImported: 1,
+				SkippedRelations:     []string{"relation rel-a obs-a->obs-b: referenced observation missing permanently"},
+			},
+		},
+		{
+			name: "no new chunks",
+			result: &engramsync.ImportResult{
+				ChunksSkipped:    1,
+				SkippedRelations: []string{"relation rel-a obs-a->obs-b: referenced observation missing permanently"},
+			},
+		},
+	}
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			syncImportWithProgress = func(_ *engramsync.Syncer, report func(engramsync.ImportProgress)) (*engramsync.ImportResult, error) {
+				report(engramsync.ImportProgress{Percentage: 100})
+				report(engramsync.ImportProgress{Percentage: 100})
+				return tc.result, nil
+			}
+			syncStatus = func(*engramsync.Syncer) (int, int, int, error) {
+				return 1, 1, 0, nil
+			}
+
+			withArgs(t, "engram", "sync", "--cloud", "--import", "--project", "proj-a")
+			stdout, stderr, recovered := captureOutputAndRecover(t, func() { cmdSync(cfg) })
+			if recovered != nil || stderr != "" {
+				t.Fatalf("expected successful cloud import, panic=%v stderr=%q", recovered, stderr)
+			}
+			if !strings.Contains(stdout, "WARNING skipped relation rel-a obs-a->obs-b: referenced observation missing permanently") {
+				t.Fatalf("expected skipped relation warning in import output, got:\n%s", stdout)
+			}
+		})
 	}
 }

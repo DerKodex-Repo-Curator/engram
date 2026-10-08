@@ -7,7 +7,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/Gentleman-Programming/engram/v2/internal/store"
+	"github.com/Gentleman-Programming/engram/v3/internal/store"
 )
 
 // ExportConfig holds all CLI flags for the obsidian-export command.
@@ -158,8 +158,21 @@ func (e *Exporter) Export() (*ExportResult, error) {
 			continue
 		}
 		absPath := filepath.Join(engRoot, relPath)
-		if err := os.Remove(absPath); err != nil && !os.IsNotExist(err) {
-			result.Errors = append(result.Errors, fmt.Errorf("delete %s: %w", absPath, err))
+		cleanRoot := filepath.Clean(engRoot)
+		cleanPath := filepath.Clean(absPath)
+		if !strings.HasPrefix(cleanPath, cleanRoot+string(filepath.Separator)) {
+			result.Errors = append(result.Errors, fmt.Errorf("unsafe path rejected (would escape export root): %s", cleanPath))
+			continue
+		}
+		root, err := os.OpenRoot(engRoot)
+		if err != nil {
+			result.Errors = append(result.Errors, fmt.Errorf("open export root for delete %s: %w", cleanPath, err))
+			continue
+		}
+		err = root.Remove(relPath)
+		_ = root.Close()
+		if err != nil && !os.IsNotExist(err) {
+			result.Errors = append(result.Errors, fmt.Errorf("delete %s: %w", cleanPath, err))
 		} else {
 			result.Deleted++
 			delete(state.Files, obs.ID)
