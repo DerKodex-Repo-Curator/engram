@@ -18,9 +18,16 @@
 </p>
 
 <p>
+<a href="https://trendshift.io/repositories/22750?utm_source=trendshift-badge&amp;utm_medium=badge&amp;utm_campaign=badge-trendshift-22750" target="_blank" rel="noopener noreferrer"><img src="https://trendshift.io/api/badge/repositories/22750" alt="Gentleman-Programming%2Fengram | Trendshift" width="250" height="55"/></a>
+<a href="https://trendshift.io/repositories/22750?utm_source=trendshift-badge&amp;utm_medium=badge&amp;utm_campaign=badge-trendshift-22750" target="_blank" rel="noopener noreferrer"><img src="https://trendshift.io/api/badge/trendshift/repositories/22750/weekly?language=Go" alt="Gentleman-Programming%2Fengram | Trendshift" width="250" height="55"/></a>
+<a href="https://trendshift.io/repositories/22750?utm_source=trendshift-badge&amp;utm_medium=badge&amp;utm_campaign=badge-trendshift-22750" target="_blank" rel="noopener noreferrer"><img src="https://trendshift.io/api/badge/trendshift/repositories/22750/monthly?language=Go" alt="Gentleman-Programming%2Fengram | Trendshift" width="250" height="55"/></a>
+</p>
+
+<p>
 <a href="https://engram.gentlemanprogramming.com/"><strong>Website</strong></a> &bull;
 <a href="#get-started"><strong>Quickstart</strong></a> &bull;
 <a href="DOCS.md"><strong>Docs</strong></a> &bull;
+<a href="docs/RELEASE-STAGING.md"><strong>Candidate staging</strong></a> &bull;
 <a href="https://gentle-ai.gentlemanprogramming.com/"><strong>Gentle-AI</strong></a> &bull;
 <a href="https://gentle-ai-wiki.gentlemanprogramming.com/"><strong>Wiki</strong></a>
 </p>
@@ -83,6 +90,25 @@ Your AI coding agent forgets everything when the session ends.
 
 <div align="center"><img src="assets/branding/engram-logo-only.png" width="28" alt="" /></div>
 
+## Support the project
+
+<div align="center">
+
+<a href="https://github.com/sponsors/Gentleman-Programming"><img width="100%" src="assets/branding/sponsor-banner.svg" alt="Free forever, independent by choice. No investors, no paywalls: Gentle AI, Engram and Gentle Shell are funded by the people who use them. Sponsor on GitHub, monthly or one-time."></a>
+
+<p>
+We deliberately don't depend on investors: no outside agenda deciding the roadmap and no features locked behind paywalls.<br/>
+Donations through <a href="https://github.com/sponsors/Gentleman-Programming"><strong>GitHub Sponsors</strong></a> go straight into maintenance, new features and keeping everything free and ours.
+</p>
+
+<p>Can't donate? A ⭐, a bug report or a pull request helps too.</p>
+
+<sub>Sponsorship never buys rankings, default selections or endorsements; see <a href="TRADEMARKS.md">TRADEMARKS.md</a>.</sub>
+
+</div>
+
+<div align="center"><img src="assets/branding/engram-logo-only.png" width="28" alt="" /></div>
+
 ## Features
 
 ---
@@ -97,7 +123,11 @@ Engram (single Go binary)
 SQLite + FTS5 (~/.engram/engram.db)
 ```
 
+Codex mutating Engram tools require the running core's `/health` response to advertise `capabilities.runtime_session_resolution: true` before resolving the host session. `root_session_resume` alone is not sufficient. If the core is incompatible, upgrade it to match the CLI, manually restart the running Engram server, and start a new Codex session. Hooks never restart the server automatically. Unregistered sessions and connection or invalid-response failures remain safely blocked with distinct diagnostics; read-only and non-Engram calls are unaffected.
+
 A **Go binary** with SQLite + FTS5 full-text search, exposed through CLI, HTTP API, MCP, and an interactive TUI. It works with any MCP-compatible agent, including Claude Code, OpenCode, Gemini CLI, Codex, VS Code (Copilot), Antigravity, Cursor, and Windsurf. No Node.js, Python, or Docker is required: one binary, one SQLite file.
+
+The data directory defaults to `~/.engram`; a nonblank `ENGRAM_DATA_DIR` overrides it and must be an absolute path. On Windows, local-SQLite commands (including `serve`, `mcp`, and `doctor`) create and check `<data-directory>/tmp/sqlite` before opening SQLite, then set `TEMP` and `TMP` for that process only. Startup fails with an operation-specific diagnostic if the directory cannot be used. User/system environment settings and the working directory are unchanged. The directory is shared between processes and is not cleaned by Engram; SQLite manages its own uniquely named temporary files. This preparation also covers cloud `status`, `enroll`, `unenroll`, `attest-prompt-source`, and the local-store `cloud upgrade` operations (`doctor`, `repair`, `bootstrap`, `remirror`, `status`, `rollback`). It does not run for `protocol-mode`, `setup`, `cloud serve`, `cloud config`, top-level `cloud repair` or `cloud bootstrap` (distinct from the included `cloud upgrade repair` and `cloud upgrade bootstrap`), other `cloud upgrade` subcommands, or unknown commands. Existing orphan-database migration behavior is unchanged, including for commands excluded from this preparation. Linux/macOS, config-free commands, isolated self-tests, `compatibility`, and `migrate-copy` retain their existing behavior.
 
 **[Docs →](docs/ARCHITECTURE.md)**
 
@@ -149,7 +179,7 @@ engram tui
   <img src="assets/tui-search.png" alt="TUI Search Results" width="400" />
 </p>
 
-Navigate with `j`/`k`, use `Enter` to drill in, `c` to copy content to the clipboard, `/` to search, and `Esc` to go back. The TUI uses the Catppuccin Mocha theme.
+Navigate with `j`/`k`, use `Enter` to drill in, `c` to copy content to the clipboard, `/` to search, and `Esc` to go back. The TUI uses the Engram Elephant color palette.
 
 **[Docs →](DOCS.md#terminal-ui-tui)**
 
@@ -159,8 +189,8 @@ Navigate with `j`/`k`, use `Enter` to drill in, `c` to copy content to the clipb
 
 | Component | What it does |
 | :--- | :--- |
-| **[MCP tools](DOCS.md#mcp-tools-23-tools)** | Save, search, timeline, session, review, and diagnosis tools for your agent |
-| **[HTTP API](DOCS.md#http-api-endpoints)** | The same memory over local HTTP endpoints |
+| **[MCP tools](DOCS.md#mcp-tools-27-tools)** | Save, search, timeline, session, review, and diagnosis tools for your agent |
+| **[HTTP API](DOCS.md#http-api-endpoints)** | The same memory over local HTTP endpoints; [compound agent workflows](docs/HTTP-AGENT-WORKFLOWS.md) |
 | **[Doctor](docs/DOCTOR.md)** | `engram doctor` — read-only operational diagnostics |
 | **[Conflict surfacing](docs/AGENT-SETUP.md#conflict-surfacing-automatic)** | Flags related or conflicting memories so the agent can judge them |
 | **[Plugins](docs/PLUGINS.md)** | OpenCode and Claude Code plugin details |
@@ -219,6 +249,49 @@ For Claude Code, rerunning setup updates the marketplace and the user-scope `eng
 
 <div align="center"><img src="assets/branding/engram-logo-only.png" width="28" alt="" /></div>
 
+## Read-only compatibility observations
+
+Before considering an existing store, run the explicit-path probe:
+
+```sh
+engram compatibility --data-dir /absolute/path/to/fixture --json
+```
+
+This command dispatches before updates, configuration, orphan migration or
+`Store.New`. It reads directory metadata, the SQLite header and `.instance-id`
+only; it does not load SQLite, read memories, create directories/locks or repair
+identity. Exactly one `--data-dir` and one `--json` are accepted; any other
+argument, including `--help`, prints the usage line to stderr. Invalid arguments
+or unsafe metadata produce exit 2, no stdout and a diagnostic on stderr.
+`engram help` lists the command. Successful observations produce exit 0 and one
+JSON object with `revision: 1`, `source: "offline"`, both authorization flags
+false and, for an existing store, its `instance_id`. Status is `fresh` for
+an empty directory, `legacy_schema`/`future_schema` for non-current headers,
+or `unknown_shape` for a current header. Missing directories, malformed headers,
+missing/invalid identity, nonregular database/identity entries, database-name
+ambiguity, WAL/SHM/journal sidecars and observed metadata changes are rejected.
+Directory aliases are resolved; no filesystem path is returned in the JSON.
+
+**Offline success never authorizes opening an existing store.** A current header
+cannot prove schema shape, and normal schema-1 startup still executes DDL and
+repairs. These observations are not atomic snapshots or leases; an undetected
+race cannot grant permission because offline authorization is always false.
+
+`GET /compatibility` provides the actual running store's startup facts, under
+the same optional bearer authentication as other protected API routes. A
+successful current-schema startup returns `source: "active"`, `status: "ready"`,
+`active_reuse_authorized: true`, its actual `instance_id`, a per-store-opening
+random `runtime_id`, and `capability: "startup-verified-store-v1"`. The response
+is not derived from `/health`, release version or externally supplied metadata.
+Nil, closed, generation-invalidated and future-schema-skipped handles return
+`status: "unknown"` and deny reuse. Reads do not open SQLite connections or
+resolve configuration. Startup facts do not certify arbitrary external in-place
+schema edits or future changes; clients must not treat this response as a lease,
+an authentication token or offline migration permission. Compare explicit store
+identity when reusing a selected runtime; never silently substitute another
+endpoint. Unknown evidence should leave memory disabled, with guidance to back
+up, update and restart the existing server, then recheck.
+
 ## For agents
 
 Treat Engram as a curated project memory, not a transcript sink. Use this operating contract throughout the session.
@@ -275,9 +348,10 @@ Tool availability can vary by MCP profile. Start with the intent, then use your 
 | Find prior knowledge without repeating work | `mem_search` |
 | Inspect a result in enough detail | `mem_timeline`, `mem_get_observation` |
 | Save or refine durable knowledge | `mem_save`, `mem_update`, `mem_suggest_topic_key` |
+| Consolidate observations after preview and explicit confirmation | `mem_consolidate` (Go MCP server; [contract](docs/codebase/OBSERVATION-CONSOLIDATION.md#mcp-contract)) |
 | Preserve the user's request | `mem_save_prompt` |
-| Hand off or close a session | `mem_session_summary`, `mem_session_start`, `mem_session_end` |
-| Review stale knowledge or memory relationships | `mem_review`, `mem_judge`, `mem_compare` |
+| Hand off or close a session | `mem_session_summary`, `mem_session_start`, `mem_session_end`; MCP atomic close: `mem_session_finalize` |
+| Review stale knowledge or memory relationships | `mem_review`, `mem_judge`, `mem_compare`; MCP batch: `mem_judge_many` |
 | Diagnose project or store state | `mem_doctor` |
 
 For parameters and the complete, current tool reference, see [the full documentation](DOCS.md).
@@ -291,7 +365,7 @@ For parameters and the complete, current tool reference, see [the full documenta
 | Where to go | What you'll find |
 | :--- | :--- |
 | **[Intended Usage](docs/intended-usage.md)** | The human mental model for using Engram |
-| **[Installation](docs/INSTALLATION.md)** · **[Release Policy](docs/RELEASE-POLICY.md)** | Platform support, all installation methods, and stable, RC, security-support, upgrade, and rollback guidance |
+| **[Installation](docs/INSTALLATION.md)** · **[Release Policy](docs/RELEASE-POLICY.md)** · **[SignPath TEST pilot](docs/signpath-test.md)** | Platform support, release guidance, and the nonpublishing test-signing pilot |
 | **[Agent Setup](docs/AGENT-SETUP.md)** · **[Plugins](docs/PLUGINS.md)** | Per-agent configuration, compaction resilience, and OpenCode and Claude Code plugin details |
 | **[Architecture](docs/ARCHITECTURE.md)** · **[Codebase Guide](docs/CODEBASE-GUIDE.md)** | Memory model, tool behavior, project structure, flows, and implementation landmarks |
 | **[Engram Cloud](docs/engram-cloud/README.md)** · **[Team Usage](docs/TEAM-USAGE.md)** | Cloud quickstart, deployment, technical links, and shared-memory conventions |

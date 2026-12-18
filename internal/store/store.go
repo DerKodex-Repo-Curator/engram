@@ -10,6 +10,8 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"database/sql"
+	"database/sql/driver"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -32,7 +34,6 @@ import (
 
 	projectpkg "github.com/Gentleman-Programming/engram/v3/internal/project"
 	"github.com/Gentleman-Programming/engram/v3/internal/timeutil"
-	"golang.org/x/text/unicode/norm"
 	sqlite "modernc.org/sqlite"
 )
 
@@ -40,6 +41,16 @@ import (
 // constraint violation (SQLITE_CONSTRAINT_FOREIGNKEY = 787).
 // See https://www.sqlite.org/rescode.html#constraint_foreignkey
 const sqliteConstraintForeignKey = 787
+
+const (
+	maxFTSQueryBytes = 65_536
+
+	// maxFTSShortTermQueryTerms keeps LIKE fallbacks below empirically observed
+	// SQLite failures. Filtered SearchContext first failed at 990 terms, while
+	// SearchPrompts first failed at 997 terms. The cap of 768 leaves at least
+	// 221 terms of headroom below the observed worst path.
+	maxFTSShortTermQueryTerms = 768
+)
 
 const (
 	sqlitePrimaryBusy   = 5
@@ -78,12 +89,15 @@ var (
 	ErrObservationProjectImmutable              = errors.New("observation project cannot be reassigned")
 	ErrObservationTitleRequired                 = errors.New("observation title is required")
 	ErrObservationContentRequired               = errors.New("observation content is required")
+	ErrObservationOperationConflict             = errors.New("observation operation id conflicts with a different payload")
+	ErrObservationOperationExpired              = errors.New("observation operation id is outside the replay horizon")
 	ErrObservationFindReplacePairRequired       = errors.New("find and replace must be provided together")
 	ErrObservationFindReplaceContentConflict    = errors.New("find and replace cannot be combined with content")
 	ErrObservationFindReplaceInputTooLarge      = errors.New("find and replace inputs exceed maximum observation length")
 	ErrObservationFindReplaceResultTooLarge     = errors.New("replacement result exceeds maximum observation length")
 	ErrObservationFindReplaceLegacyContentLarge = errors.New("cannot partially replace oversized legacy observation")
 	ErrPromptContentRequired                    = errors.New("prompt content is required")
+	ErrFTSQueryTooLarge                         = errors.New("fts query too large")
 )
 
 // Sentinel errors for relation sync apply path (Phase 2).
@@ -157,24 +171,28 @@ const (
 )
 
 type Observation struct {
-	ID             int64   `json:"id"`
-	SyncID         string  `json:"sync_id"`
-	SessionID      string  `json:"session_id"`
-	Type           string  `json:"type"`
-	Title          string  `json:"title"`
-	Content        string  `json:"content"`
-	ToolName       *string `json:"tool_name,omitempty"`
-	Project        *string `json:"project,omitempty"`
-	Scope          string  `json:"scope"`
-	TopicKey       *string `json:"topic_key,omitempty"`
-	RevisionCount  int     `json:"revision_count"`
-	DuplicateCount int     `json:"duplicate_count"`
-	LastSeenAt     *string `json:"last_seen_at,omitempty"`
-	ReviewAfter    *string `json:"review_after,omitempty"`
-	Pinned         bool    `json:"-"`
-	CreatedAt      string  `json:"created_at"`
-	UpdatedAt      string  `json:"updated_at"`
-	DeletedAt      *string `json:"deleted_at,omitempty"`
+	ID        int64   `json:"id"`
+	SyncID    string  `json:"sync_id"`
+	SessionID string  `json:"session_id"`
+	Type      string  `json:"type"`
+	Title     string  `json:"title"`
+	Content   string  `json:"content"`
+	ToolName  *string `json:"tool_name,omitempty"`
+	Project   *string `json:"project,omitempty"`
+	Scope     string  `json:"scope"`
+	// Org is an optional, free-text grouping axis orthogonal to Scope (#776).
+	// Nil for observations saved before this field existed or without an org set.
+	Org                *string `json:"org,omitempty"`
+	TopicKey           *string `json:"topic_key,omitempty"`
+	RevisionCount      int     `json:"revision_count"`
+	DuplicateCount     int     `json:"duplicate_count"`
+	LastSeenAt         *string `json:"last_seen_at,omitempty"`
+	ReviewAfter        *string `json:"review_after,omitempty"`
+	SupersededBySyncID *string `json:"superseded_by_sync_id,omitempty"`
+	Pinned             bool    `json:"-"`
+	CreatedAt          string  `json:"created_at"`
+	UpdatedAt          string  `json:"updated_at"`
+	DeletedAt          *string `json:"deleted_at,omitempty"`
 }
 
 const (
@@ -231,6 +249,7 @@ type SearchPreviewResult struct {
 	Project     *string `json:"project,omitempty"`
 	TopicKey    *string `json:"topic_key,omitempty"`
 	Scope       string  `json:"scope"`
+	Org         *string `json:"org,omitempty"`
 	ReviewAfter *string `json:"review_after,omitempty"`
 	Pinned      bool    `json:"-"`
 	CreatedAt   string  `json:"created_at"`
@@ -259,22 +278,23 @@ type Stats struct {
 }
 
 type TimelineEntry struct {
-	ID             int64   `json:"id"`
-	SessionID      string  `json:"session_id"`
-	Type           string  `json:"type"`
-	Title          string  `json:"title"`
-	Content        string  `json:"content"`
-	ToolName       *string `json:"tool_name,omitempty"`
-	Project        *string `json:"project,omitempty"`
-	Scope          string  `json:"scope"`
-	TopicKey       *string `json:"topic_key,omitempty"`
-	RevisionCount  int     `json:"revision_count"`
-	DuplicateCount int     `json:"duplicate_count"`
-	LastSeenAt     *string `json:"last_seen_at,omitempty"`
-	CreatedAt      string  `json:"created_at"`
-	UpdatedAt      string  `json:"updated_at"`
-	DeletedAt      *string `json:"deleted_at,omitempty"`
-	IsFocus        bool    `json:"is_focus"` // true for the anchor observation
+	SupersededBySyncID *string `json:"superseded_by_sync_id,omitempty"`
+	ID                 int64   `json:"id"`
+	SessionID          string  `json:"session_id"`
+	Type               string  `json:"type"`
+	Title              string  `json:"title"`
+	Content            string  `json:"content"`
+	ToolName           *string `json:"tool_name,omitempty"`
+	Project            *string `json:"project,omitempty"`
+	Scope              string  `json:"scope"`
+	TopicKey           *string `json:"topic_key,omitempty"`
+	RevisionCount      int     `json:"revision_count"`
+	DuplicateCount     int     `json:"duplicate_count"`
+	LastSeenAt         *string `json:"last_seen_at,omitempty"`
+	CreatedAt          string  `json:"created_at"`
+	UpdatedAt          string  `json:"updated_at"`
+	DeletedAt          *string `json:"deleted_at,omitempty"`
+	IsFocus            bool    `json:"is_focus"` // true for the anchor observation
 }
 
 type TimelineResult struct {
@@ -289,19 +309,42 @@ type SearchOptions struct {
 	Type      string `json:"type,omitempty"`
 	Project   string `json:"project,omitempty"`
 	Scope     string `json:"scope,omitempty"`
+	Org       string `json:"org,omitempty"`
 	Limit     int    `json:"limit,omitempty"`
 	MatchMode string `json:"match_mode,omitempty"` // "all" (default) | "any"
 }
 
 type AddObservationParams struct {
-	SessionID string `json:"session_id"`
-	Type      string `json:"type"`
-	Title     string `json:"title"`
-	Content   string `json:"content"`
-	ToolName  string `json:"tool_name,omitempty"`
-	Project   string `json:"project,omitempty"`
-	Scope     string `json:"scope,omitempty"`
-	TopicKey  string `json:"topic_key,omitempty"`
+	ProjectProvenance *ProjectProvenance `json:"project_provenance,omitempty"`
+	SessionID         string             `json:"session_id"`
+	Type              string             `json:"type"`
+	Title             string             `json:"title"`
+	Content           string             `json:"content"`
+	ToolName          string             `json:"tool_name,omitempty"`
+	Project           string             `json:"project,omitempty"`
+	Scope             string             `json:"scope,omitempty"`
+	TopicKey          string             `json:"topic_key,omitempty"`
+	OperationID       string             `json:"operation_id,omitempty"`
+	Timings           *WriteTimings      `json:"-"`
+	// Org is a free-text grouping axis orthogonal to Scope (#776). Empty means unset.
+	Org            string `json:"org,omitempty"`
+	managedRuntime *managedRuntimeWrite
+}
+
+// WriteTimings collects one write operation's local database stages. It holds
+// durations only; callers must not add request values or identifiers.
+type WriteTimings struct {
+	ConnectionWait time.Duration
+	Transaction    time.Duration
+	Commit         time.Duration
+	Attempts       int
+}
+
+// AddObservationResult reports whether an observation save created a new
+// logical result or returned an exact replay from the operation ledger.
+type AddObservationResult struct {
+	ID       int64
+	Replayed bool
 }
 
 type UpdateObservationParams struct {
@@ -326,10 +369,11 @@ type Prompt struct {
 }
 
 type AddPromptParams struct {
-	SessionID     string `json:"session_id"`
-	Content       string `json:"content"`
-	Project       string `json:"project,omitempty"`
-	SourceInboxID string `json:"source_inbox_id,omitempty"`
+	ProjectProvenance *ProjectProvenance `json:"project_provenance,omitempty"`
+	SessionID         string             `json:"session_id"`
+	Content           string             `json:"content"`
+	Project           string             `json:"project,omitempty"`
+	SourceInboxID     string             `json:"source_inbox_id,omitempty"`
 }
 
 // TruncationMetadata describes storage content processing after private-tag redaction.
@@ -366,6 +410,11 @@ const (
 	SyncEntityObservation = "observation"
 	SyncEntityPrompt      = "prompt"
 	SyncEntityRelation    = "relation"
+	// SyncEntityProject marks project-level delete tombstones. It is never an
+	// upsert payload entity: sync_mutations only journals session, observation,
+	// and prompt rows, so a project tombstone carries delete evidence for a
+	// whole project rather than a transportable row.
+	SyncEntityProject = "project"
 
 	SyncOpUpsert = "upsert"
 	SyncOpDelete = "delete"
@@ -403,15 +452,29 @@ const (
 )
 
 // decayReviewAfterMonths maps observation type → month offset for review_after.
-// Types absent from this map get review_after = NULL (Phase 1 behavior).
+// These are initial review prompts, not expiration deadlines. Unmapped types
+// receive no default; existing rows are not backfilled.
 var decayReviewAfterMonths = map[string]int{
+	"decision":     decayDecisionMonths,
+	"policy":       decayPolicyMonths,
+	"preference":   decayPreferenceMonths,
+	"config":       decayPreferenceMonths,
+	"discovery":    decayDecisionMonths,
+	"pattern":      decayDecisionMonths,
+	"architecture": decayPolicyMonths,
+	"bugfix":       decayPolicyMonths,
+}
+
+// Legacy sync payloads without review_after retain their original derivation
+// contract. New local defaults must not reinterpret imported historical records.
+var legacySyncReviewAfterMonths = map[string]int{
 	"decision":   decayDecisionMonths,
 	"policy":     decayPolicyMonths,
 	"preference": decayPreferenceMonths,
 }
 
 const observationSelectColumns = `id, ifnull(sync_id, '') as sync_id, session_id, type, title, content, tool_name, project,
-	       scope, topic_key, revision_count, duplicate_count, last_seen_at, review_after, pinned, created_at, updated_at, deleted_at`
+	       scope, org, topic_key, revision_count, duplicate_count, last_seen_at, review_after, pinned, created_at, updated_at, deleted_at, superseded_by_sync_id`
 
 type SyncState struct {
 	TargetKey           string  `json:"target_key"`
@@ -617,15 +680,19 @@ type syncObservationPayload struct {
 	ToolName       *string `json:"tool_name,omitempty"`
 	Project        *string `json:"project,omitempty"`
 	Scope          string  `json:"scope"`
+	Org            *string `json:"org,omitempty"`
 	TopicKey       *string `json:"topic_key,omitempty"`
 	RevisionCount  int     `json:"revision_count"`
 	DuplicateCount int     `json:"duplicate_count"`
 	LastSeenAt     *string `json:"last_seen_at,omitempty"`
-	CreatedAt      string  `json:"created_at,omitempty"`
-	UpdatedAt      string  `json:"updated_at,omitempty"`
-	Deleted        bool    `json:"deleted,omitempty"`
-	DeletedAt      *string `json:"deleted_at,omitempty"`
-	HardDelete     bool    `json:"hard_delete,omitempty"`
+	// Raw JSON distinguishes an absent legacy field from an explicit null reset.
+	ReviewAfter        json.RawMessage `json:"review_after,omitempty"`
+	SupersededBySyncID *string         `json:"superseded_by_sync_id,omitempty"`
+	CreatedAt          string          `json:"created_at,omitempty"`
+	UpdatedAt          string          `json:"updated_at,omitempty"`
+	Deleted            bool            `json:"deleted,omitempty"`
+	DeletedAt          *string         `json:"deleted_at,omitempty"`
+	HardDelete         bool            `json:"hard_delete,omitempty"`
 }
 
 type syncPromptPayload struct {
@@ -855,11 +922,17 @@ func (s *Store) DataDir() string {
 // ─── Store ───────────────────────────────────────────────────────────────────
 
 type Store struct {
-	db         *sql.DB
-	cfg        Config
-	instanceID string
-	generation *databaseGeneration
-	hooks      storeHooks
+	contextHistoryNow       func() time.Time // Optional per-store clock for deterministic calendar tests.
+	contextHistoryAfterRead func(string)     // Optional per-store barrier for snapshot regression tests.
+	compatibilityClosed     atomic.Bool
+	compatibilityReady      bool
+	compatibilityRuntimeID  string
+	db                      *sql.DB
+	cfg                     Config
+	instanceID              string
+	generation              *databaseGeneration
+	hooks                   storeHooks
+	readinessDB             *sql.DB
 
 	repairMu        sync.Mutex
 	repairDone      bool
@@ -1016,34 +1089,77 @@ func New(cfg Config) (*Store, error) {
 	return newStore(cfg)
 }
 
+// NewWithContext opts into cancellable startup lock acquisition. Both startup
+// locks are acquired before identity publication or opening SQLite. Construction
+// remains synchronous; cancellation never leaves live store work behind.
+// New preserves the existing shared/default startup ordering and lock lifetime.
+func NewWithContext(ctx context.Context, cfg Config) (*Store, error) {
+	return newStoreWithStartupContext(ctx, cfg, true)
+}
+
+// NewWithStartupContext allows cancellation of startup waits while preserving
+// the shared store's lock order. Migrations already in progress finish synchronously.
+func NewWithStartupContext(ctx context.Context, cfg Config) (*Store, error) {
+	return newStoreWithStartupContext(ctx, cfg, false)
+}
+
 // newWithoutRepair is retained as a test helper alias for New.
 func newWithoutRepair(cfg Config) (*Store, error) {
 	return newStore(cfg)
 }
 
 func newStore(cfg Config) (*Store, error) {
-	if !filepath.IsAbs(cfg.DataDir) {
-		return nil, fmt.Errorf("engram: data directory must be an absolute path, got %q — set ENGRAM_DATA_DIR or ensure your home directory is resolvable", cfg.DataDir)
+	return newStoreWithStartupContext(context.Background(), cfg, false)
+}
+
+func newStoreWithStartupContext(ctx context.Context, cfg Config, ownedStartup bool) (*Store, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
-	if err := checkDataDirectoryFilesystem(cfg.DataDir); err != nil {
+	trace := startupTraceFrom(ctx)
+	trace.Mark("data-directory")
+	if err := ValidateDataDirectory(cfg.DataDir); err != nil {
 		return nil, err
 	}
 	if err := os.MkdirAll(cfg.DataDir, 0755); err != nil {
 		return nil, fmt.Errorf("engram: create data dir: %w", err)
 	}
-	instanceID, err := EnsureInstanceID(cfg.DataDir)
+	var instanceID string
+	var err error
+	trace.Mark("identity")
+	if ownedStartup {
+		unlockInstance, lockErr := acquireMigrationLockContext(ctx, filepath.Join(cfg.DataDir, ".instance-id.lock"))
+		if lockErr != nil {
+			return nil, fmt.Errorf("engram: acquire instance identity lock: %w", lockErr)
+		}
+		defer unlockInstance()
+		unlockMigration, lockErr := acquireMigrationLockContext(ctx, filepath.Join(cfg.DataDir, ".migrate.lock"))
+		if lockErr != nil {
+			return nil, fmt.Errorf("engram: acquire migration lock: %w", lockErr)
+		}
+		defer unlockMigration()
+		instanceID, err = ensureInstanceIDLocked(ctx, cfg.DataDir)
+	} else {
+		instanceID, err = EnsureInstanceIDContext(ctx, cfg.DataDir)
+	}
 	if err != nil {
 		return nil, err
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 
+	trace.Mark("database-file")
 	dbPath := filepath.Join(cfg.DataDir, "engram.db")
 	if err := ensureDatabaseFile(dbPath); err != nil {
 		return nil, fmt.Errorf("engram: create database file: %w", err)
 	}
+	trace.Mark("database-generation")
 	generation, err := newDatabaseGeneration(dbPath)
 	if err != nil {
 		return nil, fmt.Errorf("engram: capture database generation: %w", err)
 	}
+	trace.Mark("sqlite-open")
 	db, err := openDB(dbPath, generation)
 	if err != nil {
 		return nil, fmt.Errorf("engram: open database: %w", err)
@@ -1056,24 +1172,60 @@ func newStore(cfg Config) (*Store, error) {
 		}
 	}()
 
-	if err := primeConnection(db); err != nil {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	trace.Mark("sqlite-prime")
+	if err := primeConnection(ctx, db); err != nil {
 		return nil, err
 	}
 
-	s := &Store{db: db, cfg: cfg, instanceID: instanceID, generation: generation, hooks: defaultStoreHooks()}
-	if err := s.runStartupMigrations(); err != nil {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	readinessDB, err := openGenerationDB(readinessDSN(dbPath), generation, true)
+	if err != nil {
+		return nil, fmt.Errorf("engram: create readiness pool: %w", err)
+	}
+	readinessDB.SetMaxOpenConns(1)
+	defer func() {
+		if !succeeded {
+			_ = readinessDB.Close()
+		}
+	}()
+	s := &Store{db: db, cfg: cfg, instanceID: instanceID, generation: generation, readinessDB: readinessDB, hooks: defaultStoreHooks()}
+	trace.Mark("startup-migrations")
+	err = s.runStartupMigrations(ctx, ownedStartup)
+	if err != nil {
 		return nil, err
 	}
 
+	if s.compatibilityReady {
+		var runtimeID [16]byte
+		if _, err := rand.Read(runtimeID[:]); err != nil {
+			return nil, fmt.Errorf("engram: runtime identity: %w", err)
+		}
+		s.compatibilityRuntimeID = hex.EncodeToString(runtimeID[:])
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	succeeded = true
+	trace.Mark("store-ready")
 	return s, nil
 }
 
 func (s *Store) Close() error {
+	s.compatibilityClosed.Store(true)
+	if s.readinessDB != nil {
+		return errors.Join(s.readinessDB.Close(), s.db.Close())
+	}
 	return s.db.Close()
 }
 
 // ─── Migrations ──────────────────────────────────────────────────────────────
+
+const sqliteBusyTimeout = "busy_timeout(5000)"
 
 // storeDSN builds the modernc.org/sqlite DSN for dbPath with the session
 // pragmas encoded as _pragma query parameters. The driver applies these to
@@ -1089,8 +1241,12 @@ func storeDSN(dbPath string) string {
 	q := url.Values{}
 	q.Set("_txlock", "immediate")
 	for _, p := range []string{
-		"busy_timeout(5000)",
+		sqliteBusyTimeout,
 		"journal_mode(WAL)",
+		// Leave room for SQLite's default 1,000-frame checkpoint interval
+		// at the largest page size. SQLite applies the limit on safe reuse
+		// or final close, so active readers can still retain pending frames.
+		"journal_size_limit(67108864)",
 		"synchronous(NORMAL)",
 		"foreign_keys(1)",
 	} {
@@ -1112,19 +1268,26 @@ var walSwitchRetryBackoffs = []time.Duration{
 
 // primeConnection opens the first physical connection with a bounded retry
 // while concurrent cold starts race the rollback-journal-to-WAL conversion.
-func primeConnection(db *sql.DB) error {
-	ctx := context.Background()
+func primeConnection(ctx context.Context, db *sql.DB) error {
 	var conn *sql.Conn
 	var lastErr error
+	trace := startupTraceFrom(ctx)
 	for attempt := 0; attempt <= len(walSwitchRetryBackoffs); attempt++ {
 		conn, lastErr = db.Conn(ctx)
 		if lastErr == nil {
 			break
 		}
+		trace.markSQLiteLock("sqlite-prime-lock-result", lastErr)
 		if !isRetryableSQLiteLockError(lastErr) || attempt == len(walSwitchRetryBackoffs) {
 			return fmt.Errorf("engram: open initial connection: %w", lastErr)
 		}
-		time.Sleep(walSwitchRetryBackoffs[attempt])
+		timer := time.NewTimer(walSwitchRetryBackoffs[attempt])
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
 	}
 	defer conn.Close()
 
@@ -1147,11 +1310,11 @@ func primeConnection(db *sql.DB) error {
 const schemaVersion = 1
 
 var migrateRunCount atomic.Int64
-var acquireStartupMigrationLock = acquireMigrationLock
+var acquireStartupMigrationLock = acquireMigrationLockOnContention
 
 // runStartupMigrations serializes migrations and the every-open repair. It
 // never writes a database with a schema version newer than this binary.
-func (s *Store) runStartupMigrations() error {
+func (s *Store) runStartupMigrations(ctx context.Context, startupLockHeld bool) error {
 	return s.generation.withStartupChecks(func() error {
 		current, err := s.readUserVersion()
 		if err != nil {
@@ -1160,11 +1323,26 @@ func (s *Store) runStartupMigrations() error {
 		if isFutureSchemaVersion(current) {
 			return nil
 		}
-		unlock, err := acquireStartupMigrationLock(filepath.Join(s.cfg.DataDir, ".migrate.lock"))
-		if err != nil {
-			return fmt.Errorf("engram: acquire migration lock: %w", err)
+		var checked *observationNormalizationCheck
+		if !startupLockHeld {
+			var onContention func()
+			if current == schemaVersion {
+				onContention = func() {
+					checked = s.checkObservationNormalization(ctx)
+					if checked != nil {
+						startupTraceFrom(ctx).Mark("observation-normalization-checked")
+					}
+				}
+			}
+			unlock, err := acquireStartupMigrationLock(ctx, filepath.Join(s.cfg.DataDir, ".migrate.lock"), onContention)
+			if checked != nil {
+				defer func(conn *sql.Conn) { _ = conn.Close() }(checked.conn)
+			}
+			if err != nil {
+				return fmt.Errorf("engram: acquire migration lock: %w", err)
+			}
+			defer unlock()
 		}
-		defer unlock()
 		if err := s.generation.check(); err != nil {
 			return fmt.Errorf("engram: check database generation after migration lock: %w", err)
 		}
@@ -1179,19 +1357,28 @@ func (s *Store) runStartupMigrations() error {
 		if isFutureSchemaVersion(current) {
 			return nil
 		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 
 		needsVersionStamp := current < schemaVersion
 		if needsVersionStamp {
 			migrateRunCount.Add(1)
+			checked = nil
 		}
-		if err := s.migrate(); err != nil {
+		trace := startupTraceFrom(ctx)
+		trace.Mark("migration-work")
+		if err := s.migrateWithObservationCheck(ctx, checked); err != nil {
+			trace.markSQLiteLock("sqlite-migration-lock-result", err)
 			return fmt.Errorf("engram: migration: %w", err)
 		}
+		trace.Mark("migration-work-complete")
 		if needsVersionStamp {
 			if err := s.setUserVersion(schemaVersion); err != nil {
 				return fmt.Errorf("engram: set user_version: %w", err)
 			}
 		}
+		s.compatibilityReady = true
 		return nil
 	})
 }
@@ -1289,8 +1476,63 @@ func (s *Store) backfillLegacySessionOwnershipModes() error {
 	return nil
 }
 
+// backfillLegacySyncMutationProjects preserves payload-first recovery followed
+// by session fallback, without updating rows whose project would remain blank.
+// CASE keeps added JSON evaluation inside the original eligibility conditions.
+func (s *Store) backfillLegacySyncMutationProjects() error {
+	// Backfill: extract project from JSON payload for existing rows with empty project.
+	if _, err := s.execHook(s.db, `
+		UPDATE sync_mutations
+		SET project = COALESCE(json_extract(payload, '$.project'), '')
+		WHERE project = '' AND payload != ''
+		  AND CASE WHEN project = '' AND payload != ''
+		      THEN COALESCE(json_extract(payload, '$.project'), '') != ''
+		      ELSE 0 END
+	`); err != nil {
+		return err
+	}
+	if _, err := s.execHook(s.db, `
+		UPDATE sync_mutations
+		SET project = COALESCE((
+			SELECT sessions.project
+			FROM sessions
+			WHERE sessions.id = json_extract(sync_mutations.payload, '$.session_id')
+		), '')
+		WHERE project = ''
+		  AND payload != ''
+		  AND ifnull(json_extract(payload, '$.session_id'), '') != ''
+		  AND CASE WHEN project = '' AND payload != ''
+		      THEN COALESCE((
+		          SELECT sessions.project FROM sessions
+		          WHERE sessions.id = json_extract(sync_mutations.payload, '$.session_id')
+		      ), '') != ''
+		      ELSE 0 END
+	`); err != nil {
+		return err
+	}
+
+	return nil
+}
+
 func (s *Store) migrate() error {
-	schema := `
+	return s.migrateWithObservationCheck(context.Background(), nil)
+}
+
+func (s *Store) migrateWithObservationCheck(ctx context.Context, checked *observationNormalizationCheck) error {
+	// Existing and partially migrated schemas can have triggers that need FTS
+	// before the legacy data migrations run. Only an empty schema can defer
+	// creation to migrateFTS, which installs tables and triggers together.
+	var existingSchema bool
+	if err := s.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM sqlite_master)`).Scan(&existingSchema); err != nil {
+		return fmt.Errorf("inspect initial schema: %w", err)
+	}
+	const baseSchema = `
+		CREATE TABLE IF NOT EXISTS project_aliases (
+			kind TEXT NOT NULL CHECK (kind IN ('key', 'cwd')),
+			alias_key TEXT NOT NULL,
+			project TEXT NOT NULL,
+			PRIMARY KEY (kind, alias_key)
+		);
 			CREATE TABLE IF NOT EXISTS sessions (
 				id         TEXT PRIMARY KEY,
 			project    TEXT NOT NULL,
@@ -1303,6 +1545,21 @@ func (s *Store) migrate() error {
 			local_creation_project TEXT
 		);
 		CREATE INDEX IF NOT EXISTS idx_sessions_project ON sessions(project);
+
+		-- Local-only retry journal; deliberately absent from export and sync payloads.
+		CREATE TABLE IF NOT EXISTS capture_project_provenance (
+ entity_kind TEXT NOT NULL,
+ entity_id TEXT NOT NULL,
+ source TEXT NOT NULL,
+ directory TEXT NOT NULL DEFAULT '',
+ raw_project TEXT NOT NULL DEFAULT '',
+ PRIMARY KEY (entity_kind, entity_id)
+ );
+ CREATE TABLE IF NOT EXISTS session_finalizations (
+			session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+			summary_id INTEGER NOT NULL,
+			summary_sync_id TEXT NOT NULL
+		);
 
 			CREATE TABLE IF NOT EXISTS observations (
 				id         INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1323,6 +1580,13 @@ func (s *Store) migrate() error {
 			created_at TEXT    NOT NULL DEFAULT (datetime('now')),
 			updated_at TEXT    NOT NULL DEFAULT (datetime('now')),
 			deleted_at TEXT,
+			review_after TEXT,
+			superseded_by_sync_id TEXT,
+			expires_at TEXT,
+			embedding BLOB,
+			embedding_model TEXT,
+			embedding_created_at TEXT,
+			org TEXT,
 			FOREIGN KEY (session_id) REFERENCES sessions(id)
 		);
 
@@ -1330,18 +1594,6 @@ func (s *Store) migrate() error {
 		CREATE INDEX IF NOT EXISTS idx_obs_type     ON observations(type);
 		CREATE INDEX IF NOT EXISTS idx_obs_project  ON observations(project);
 		CREATE INDEX IF NOT EXISTS idx_obs_created  ON observations(created_at DESC);
-
-		CREATE VIRTUAL TABLE IF NOT EXISTS observations_fts USING fts5(
-			title,
-			content,
-			tool_name,
-			type,
-			project,
-			topic_key,
-			tokenize='trigram',
-			content='observations',
-			content_rowid='id'
-		);
 
 		CREATE TABLE IF NOT EXISTS observation_versions (
 			id             INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1402,6 +1654,7 @@ func (s *Store) migrate() error {
 				active                   BOOLEAN NOT NULL DEFAULT 1,
 				last_mutation_seq        INTEGER NOT NULL DEFAULT 0,
 				last_remote_mutation_seq INTEGER,
+				superseded_by_sync_id    TEXT,
 				PRIMARY KEY (entity, entity_key)
 			);
 
@@ -1417,19 +1670,30 @@ func (s *Store) migrate() error {
 		CREATE INDEX IF NOT EXISTS idx_prompts_project ON user_prompts(project);
 		CREATE INDEX IF NOT EXISTS idx_prompts_created ON user_prompts(created_at DESC);
 
-		CREATE VIRTUAL TABLE IF NOT EXISTS prompts_fts USING fts5(
-			content,
-			project,
-			tokenize='trigram',
-			content='user_prompts',
-			content_rowid='id'
-		);
+			-- Local Git clear intent is independent of enrollment and cloud acks.
+			-- Retain events; manifest history owns export deduplication.
+			CREATE TABLE IF NOT EXISTS review_clear_events (
+				id INTEGER PRIMARY KEY AUTOINCREMENT,
+				event_key TEXT NOT NULL UNIQUE,
+				sync_id TEXT NOT NULL
+			);
 
 			CREATE TABLE IF NOT EXISTS sync_chunks (
 				target_key  TEXT NOT NULL DEFAULT 'local',
 				chunk_id    TEXT NOT NULL,
 				imported_at TEXT NOT NULL DEFAULT (datetime('now')),
 				PRIMARY KEY (target_key, chunk_id)
+			);
+
+			-- Local derived evidence, never exported as memory or sync data.
+			CREATE TABLE IF NOT EXISTS sync_chunk_delete_evidence (
+				target_key TEXT NOT NULL,
+				scope TEXT NOT NULL,
+				manifest_version INTEGER NOT NULL,
+				chunk_id TEXT NOT NULL,
+				deleted_ids TEXT NOT NULL,
+				PRIMARY KEY (target_key, scope, manifest_version, chunk_id),
+				FOREIGN KEY (target_key, chunk_id) REFERENCES sync_chunks(target_key, chunk_id) ON DELETE CASCADE
 			);
 
 			CREATE TABLE IF NOT EXISTS sync_state (
@@ -1444,7 +1708,9 @@ func (s *Store) migrate() error {
 				lease_until          TEXT,
 				last_error           TEXT,
 				last_success_at      TEXT,
-				updated_at           TEXT NOT NULL DEFAULT (datetime('now'))
+				updated_at           TEXT NOT NULL DEFAULT (datetime('now')),
+				reason_code          TEXT,
+				reason_message       TEXT
 			);
 
 			CREATE TABLE IF NOT EXISTS sync_mutations (
@@ -1461,6 +1727,7 @@ func (s *Store) migrate() error {
 				disposition_reason TEXT,
 				disposition_evidence TEXT,
 				disposition_at TEXT,
+				project TEXT NOT NULL DEFAULT '',
 				FOREIGN KEY (target_key) REFERENCES sync_state(target_key)
 			);
 
@@ -1476,6 +1743,31 @@ func (s *Store) migrate() error {
 				updated_at         TEXT NOT NULL DEFAULT (datetime('now'))
 			);
 		`
+	schema := baseSchema
+	if existingSchema {
+		schema = baseSchema + `
+		CREATE VIRTUAL TABLE IF NOT EXISTS observations_fts USING fts5(
+			title,
+			content,
+			tool_name,
+			type,
+			project,
+			topic_key,
+			tokenize='trigram remove_diacritics 1',
+			content='observations',
+			content_rowid='id'
+		);
+
+		CREATE VIRTUAL TABLE IF NOT EXISTS prompts_fts USING fts5(
+			content,
+			project,
+			tokenize='trigram remove_diacritics 1',
+			content='user_prompts',
+			content_rowid='id'
+		);
+		`
+	}
+
 	if _, err := s.execHook(s.db, schema); err != nil {
 		return err
 	}
@@ -1483,12 +1775,16 @@ func (s *Store) migrate() error {
 		return err
 	}
 
-	observationColumns := []struct {
-		name       string
-		definition string
-	}{
+	observationColumns := []migrationColumn{
 		{name: "sync_id", definition: "TEXT"},
 		{name: "scope", definition: "TEXT NOT NULL DEFAULT 'project'"},
+		// org-grouping-axis (#776): a second grouping axis orthogonal to scope,
+		// additive nullable, empty/NULL by default. Treated exactly like scope —
+		// present in the fresh CREATE TABLE, in this primary upgrade batch, and in
+		// the legacy observations rebuild — so it is NOT part of the memory-
+		// conflict batch (which has its own asserted ALTER count) and needs no
+		// extra observations metadata read.
+		{name: "org", definition: "TEXT"},
 		{name: "topic_key", definition: "TEXT"},
 		{name: "normalized_hash", definition: "TEXT"},
 		{name: "revision_count", definition: "INTEGER NOT NULL DEFAULT 1"},
@@ -1498,22 +1794,18 @@ func (s *Store) migrate() error {
 		{name: "updated_at", definition: "TEXT NOT NULL DEFAULT ''"},
 		{name: "deleted_at", definition: "TEXT"},
 	}
-	for _, c := range observationColumns {
-		if err := s.addColumnIfNotExists("observations", c.name, c.definition); err != nil {
-			return err
-		}
+	if err := s.addColumnsIfNotExists("observations", observationColumns...); err != nil {
+		return err
 	}
 
 	if err := s.migrateLegacyObservationsTable(); err != nil {
 		return err
 	}
-	if err := s.addColumnIfNotExists("sessions", "ownership_mode", "TEXT"); err != nil {
-		return err
-	}
-	if err := s.addColumnIfNotExists("sessions", "runtime_lease_expires_at", "TEXT"); err != nil {
-		return err
-	}
-	if err := s.addColumnIfNotExists("sessions", "local_creation_project", "TEXT"); err != nil {
+	if err := s.addColumnsIfNotExists("sessions",
+		migrationColumn{"ownership_mode", "TEXT"},
+		migrationColumn{"runtime_lease_expires_at", "TEXT"},
+		migrationColumn{"local_creation_project", "TEXT"},
+	); err != nil {
 		return err
 	}
 	// Legacy rows remain unclassified unless their persisted identity proves a
@@ -1522,26 +1814,27 @@ func (s *Store) migrate() error {
 		return err
 	}
 
-	if err := s.addColumnIfNotExists("user_prompts", "sync_id", "TEXT"); err != nil {
+	if err := s.addColumnsIfNotExists("user_prompts",
+		migrationColumn{"sync_id", "TEXT"},
+		migrationColumn{"source_inbox_id", "TEXT"},
+		migrationColumn{"local_creation_session_id", "TEXT"},
+		migrationColumn{"local_creation_inbox_id", "TEXT"},
+		migrationColumn{"local_creation_project", "TEXT"},
+	); err != nil {
 		return err
 	}
-	if err := s.addColumnIfNotExists("user_prompts", "source_inbox_id", "TEXT"); err != nil {
+	if err := s.addColumnsIfNotExists("prompt_tombstones",
+		migrationColumn{"source_inbox_id", "TEXT"},
+		migrationColumn{"local_creation_session_id", "TEXT"},
+		migrationColumn{"local_creation_inbox_id", "TEXT"},
+		migrationColumn{"local_creation_project", "TEXT"},
+	); err != nil {
 		return err
 	}
-	for _, column := range []string{"local_creation_session_id", "local_creation_inbox_id", "local_creation_project"} {
-		if err := s.addColumnIfNotExists("user_prompts", column, "TEXT"); err != nil {
-			return err
-		}
-	}
-	if err := s.addColumnIfNotExists("prompt_tombstones", "source_inbox_id", "TEXT"); err != nil {
-		return err
-	}
-	for _, column := range []string{"local_creation_session_id", "local_creation_inbox_id", "local_creation_project"} {
-		if err := s.addColumnIfNotExists("prompt_tombstones", column, "TEXT"); err != nil {
-			return err
-		}
-	}
-	if err := s.addColumnIfNotExists("sync_delete_tombstones", "last_remote_mutation_seq", "INTEGER"); err != nil {
+	if err := s.addColumnsIfNotExists("sync_delete_tombstones",
+		migrationColumn{"superseded_by_sync_id", "TEXT"},
+		migrationColumn{"last_remote_mutation_seq", "INTEGER"},
+	); err != nil {
 		return err
 	}
 	if err := s.migrateFTS(); err != nil {
@@ -1552,6 +1845,8 @@ func (s *Store) migrate() error {
 		CREATE INDEX IF NOT EXISTS idx_obs_scope ON observations(scope);
 		CREATE INDEX IF NOT EXISTS idx_obs_sync_id ON observations(sync_id);
 		CREATE INDEX IF NOT EXISTS idx_obs_project_lower ON observations(LOWER(project));
+		CREATE INDEX IF NOT EXISTS idx_sessions_project_lower ON sessions(LOWER(project));
+		CREATE INDEX IF NOT EXISTS idx_prompts_project_lower ON user_prompts(LOWER(project));
 		CREATE INDEX IF NOT EXISTS idx_obs_topic ON observations(topic_key, project, scope, updated_at DESC);
 		CREATE INDEX IF NOT EXISTS idx_obs_deleted ON observations(deleted_at);
 		CREATE INDEX IF NOT EXISTS idx_obs_dedupe ON observations(normalized_hash, project, scope, type, title, created_at DESC);
@@ -1567,29 +1862,28 @@ func (s *Store) migrate() error {
 	}
 
 	// Project-scoped sync: add project column to sync_mutations and enrollment table.
-	if err := s.addColumnIfNotExists("sync_mutations", "project", "TEXT NOT NULL DEFAULT ''"); err != nil {
-		return err
-	}
-	for _, c := range []struct{ name, definition string }{
+	if err := s.addColumnsIfNotExists("sync_mutations", []migrationColumn{
+		{"project", "TEXT NOT NULL DEFAULT ''"},
 		{"disposition", "TEXT NOT NULL DEFAULT 'pending'"},
 		{"disposition_reason", "TEXT"},
 		{"disposition_evidence", "TEXT"},
 		{"disposition_at", "TEXT"},
-	} {
-		if err := s.addColumnIfNotExists("sync_mutations", c.name, c.definition); err != nil {
-			return err
-		}
-	}
-	if _, err := s.execHook(s.db, `UPDATE sync_mutations SET disposition = 'pending' WHERE disposition IS NULL OR disposition = ''`); err != nil {
+	}...); err != nil {
 		return err
 	}
-	if err := s.addColumnIfNotExists("sync_state", "reason_code", "TEXT"); err != nil {
+	// Selecting keys inside the UPDATE lets SQLite scan the covering transport
+	// index, when present, and visit journal table rows only when repair is needed.
+	if _, err := s.execHook(s.db, `
+		UPDATE sync_mutations SET disposition = 'pending'
+		WHERE seq IN (SELECT seq FROM sync_mutations WHERE disposition IS NULL OR disposition = '')
+	`); err != nil {
 		return err
 	}
-	if err := s.addColumnIfNotExists("sync_state", "reason_message", "TEXT"); err != nil {
-		return err
-	}
-	if err := s.addColumnIfNotExists("sync_state", "last_success_at", "TEXT"); err != nil {
+	if err := s.addColumnsIfNotExists("sync_state",
+		migrationColumn{"reason_code", "TEXT"},
+		migrationColumn{"reason_message", "TEXT"},
+		migrationColumn{"last_success_at", "TEXT"},
+	); err != nil {
 		return err
 	}
 	if err := s.migrateSyncChunksTable(); err != nil {
@@ -1598,23 +1892,19 @@ func (s *Store) migrate() error {
 
 	// ── Phase: memory-conflict-surfacing — B.1 ──────────────────────────────
 	// Additive nullable columns on observations for conflict surfacing, decay,
-	// and embedding reservation.  All applied via addColumnIfNotExists so that
+	// and embedding reservation. Applied as a fresh schema batch so that
 	// running migrate() on a fresh DB (where CREATE TABLE already added these
 	// columns) is a no-op.
-	memConflictObsCols := []struct {
-		name       string
-		definition string
-	}{
+	memConflictObsCols := []migrationColumn{
 		{name: "review_after", definition: "TEXT"},
+		{name: "superseded_by_sync_id", definition: "TEXT"},
 		{name: "expires_at", definition: "TEXT"},
 		{name: "embedding", definition: "BLOB"},
 		{name: "embedding_model", definition: "TEXT"},
 		{name: "embedding_created_at", definition: "TEXT"},
 	}
-	for _, c := range memConflictObsCols {
-		if err := s.addColumnIfNotExists("observations", c.name, c.definition); err != nil {
-			return err
-		}
+	if err := s.addColumnsIfNotExists("observations", memConflictObsCols...); err != nil {
+		return err
 	}
 
 	// ── Phase: memory-conflict-surfacing — B.2 ──────────────────────────────
@@ -1655,6 +1945,15 @@ func (s *Store) migrate() error {
 		return err
 	}
 
+	// ── Phase: org-grouping-axis (#776) ─────────────────────────────────────
+	// The org column is added with the primary observations batch above (like
+	// scope); here we only index it for grouping/filtering queries. Created after
+	// the memory_relations table so it stays outside the observation column-batch
+	// window asserted by TestObservationSchemaInitialColumnBatch.
+	if _, err := s.execHook(s.db, `CREATE INDEX IF NOT EXISTS idx_obs_org ON observations(org)`); err != nil {
+		return err
+	}
+
 	if _, err := s.execHook(s.db, `
 		CREATE TABLE IF NOT EXISTS sync_enrolled_projects (
 			project     TEXT PRIMARY KEY,
@@ -1664,44 +1963,13 @@ func (s *Store) migrate() error {
 	`); err != nil {
 		return err
 	}
-	// Backfill: extract project from JSON payload for existing rows with empty project.
-	if _, err := s.execHook(s.db, `
-		UPDATE sync_mutations
-		SET project = COALESCE(json_extract(payload, '$.project'), '')
-		WHERE project = '' AND payload != ''
-	`); err != nil {
-		return err
-	}
-	if _, err := s.execHook(s.db, `
-		UPDATE sync_mutations
-		SET project = COALESCE((
-			SELECT sessions.project
-			FROM sessions
-			WHERE sessions.id = json_extract(sync_mutations.payload, '$.session_id')
-		), '')
-		WHERE project = ''
-		  AND payload != ''
-		  AND ifnull(json_extract(payload, '$.session_id'), '') != ''
-	`); err != nil {
+	if err := s.backfillLegacySyncMutationProjects(); err != nil {
 		return err
 	}
 
-	if _, err := s.execHook(s.db, `UPDATE observations SET scope = 'project' WHERE scope IS NULL OR scope = ''`); err != nil {
-		return err
-	}
-	if _, err := s.execHook(s.db, `UPDATE observations SET topic_key = NULL WHERE topic_key = ''`); err != nil {
-		return err
-	}
-	if _, err := s.execHook(s.db, `UPDATE observations SET revision_count = 1 WHERE revision_count IS NULL OR revision_count < 1`); err != nil {
-		return err
-	}
-	if _, err := s.execHook(s.db, `UPDATE observations SET duplicate_count = 1 WHERE duplicate_count IS NULL OR duplicate_count < 1`); err != nil {
-		return err
-	}
-	if _, err := s.execHook(s.db, `UPDATE observations SET updated_at = created_at WHERE updated_at IS NULL OR updated_at = ''`); err != nil {
-		return err
-	}
-	if _, err := s.execHook(s.db, `UPDATE observations SET sync_id = 'obs-' || lower(hex(randomblob(16))) WHERE sync_id IS NULL OR sync_id = ''`); err != nil {
+	if checked.unchanged(ctx, s.generation) {
+		startupTraceFrom(ctx).Mark("observation-normalization-reused")
+	} else if err := s.normalizeLegacyObservations(); err != nil {
 		return err
 	}
 
@@ -1743,7 +2011,12 @@ func (s *Store) migrate() error {
 	}
 
 	if err := s.withTx(func(tx *sql.Tx) error {
-		_, err := s.execHook(tx, `UPDATE observations SET project = CAST(project AS TEXT) WHERE typeof(project) = 'blob'`)
+		// X'' is the smallest BLOB, and SQLite sorts BLOBs after other
+		// storage classes. This bound lets the existing project index seek.
+		_, err := s.execHook(tx, `
+			UPDATE observations SET project = CAST(project AS TEXT)
+			WHERE typeof(project) = 'blob' AND project >= X''
+		`)
 		return err
 	}); err != nil {
 		return err
@@ -1774,10 +2047,7 @@ func (s *Store) migrate() error {
 	`); err != nil {
 		return err
 	}
-	deferredColumns := []struct {
-		name       string
-		definition string
-	}{
+	deferredColumns := []migrationColumn{
 		{name: "target_key", definition: "TEXT NOT NULL DEFAULT ''"},
 		{name: "remote_seq", definition: "INTEGER NOT NULL DEFAULT 0"},
 		{name: "entity_key", definition: "TEXT NOT NULL DEFAULT ''"},
@@ -1794,10 +2064,8 @@ func (s *Store) migrate() error {
 		// at all, which is itself one of the reasons its row is dead.
 		{name: "payload_sync_id", definition: "TEXT NOT NULL DEFAULT ''"},
 	}
-	for _, c := range deferredColumns {
-		if err := s.addColumnIfNotExists("sync_apply_deferred", c.name, c.definition); err != nil {
-			return err
-		}
+	if err := s.addColumnsIfNotExists("sync_apply_deferred", deferredColumns...); err != nil {
+		return err
 	}
 	if _, err := s.execHook(s.db, `
 		CREATE INDEX IF NOT EXISTS idx_sad_scope_status_seen
@@ -1850,6 +2118,62 @@ func (s *Store) migrate() error {
 		CREATE INDEX IF NOT EXISTS idx_memrel_status_created
 			ON memory_relations(judgment_status, created_at DESC);
 	`); err != nil {
+		return err
+	}
+
+	// ── Phase: replay-safe observation saves ────────────────────────────────
+	// Durable idempotency ledger for observation writes. Each row binds an
+	// operation ID (generated by the client) to the canonical fingerprint of
+	// the save and the committed observation ID. Replays with the same ID and
+	// equivalent fingerprint return the original result; mismatched payloads
+	// are rejected as conflicts. observation_id is nullable and the foreign
+	// key uses ON DELETE SET NULL so that deleting an observation turns the
+	// ledger row into a tombstone instead of silently allowing the same
+	// operation ID to be replayed against a different payload later.
+	if _, err := s.execHook(s.db, `
+		CREATE TABLE IF NOT EXISTS observation_save_operations (
+			operation_id     TEXT    NOT NULL PRIMARY KEY,
+			fingerprint      TEXT    NOT NULL,
+			observation_id   INTEGER,
+			created_at       TEXT    NOT NULL DEFAULT (datetime('now')),
+			FOREIGN KEY (observation_id) REFERENCES observations(id) ON DELETE SET NULL
+		);
+		CREATE INDEX IF NOT EXISTS idx_obs_save_op_created
+			ON observation_save_operations(created_at);
+	`); err != nil {
+		return err
+	}
+
+	return nil
+}
+
+// normalizeLegacyObservations preserves the ordered repair statements, while
+// healthy databases need only one check. Keep the guard predicates equivalent
+// to the repairs below; do not cache the result between migration runs.
+func (s *Store) normalizeLegacyObservations() error {
+	var needsNormalization bool
+	if err := s.db.QueryRow(observationNormalizationNeeded).Scan(&needsNormalization); err != nil {
+		return fmt.Errorf("inspect legacy observations: %w", err)
+	}
+	if !needsNormalization {
+		return nil
+	}
+	if _, err := s.execHook(s.db, `UPDATE observations SET scope = 'project' WHERE scope IS NULL OR scope = ''`); err != nil {
+		return err
+	}
+	if _, err := s.execHook(s.db, `UPDATE observations SET topic_key = NULL WHERE topic_key = ''`); err != nil {
+		return err
+	}
+	if _, err := s.execHook(s.db, `UPDATE observations SET revision_count = 1 WHERE revision_count IS NULL OR revision_count < 1`); err != nil {
+		return err
+	}
+	if _, err := s.execHook(s.db, `UPDATE observations SET duplicate_count = 1 WHERE duplicate_count IS NULL OR duplicate_count < 1`); err != nil {
+		return err
+	}
+	if _, err := s.execHook(s.db, `UPDATE observations SET updated_at = created_at WHERE updated_at IS NULL OR updated_at = ''`); err != nil {
+		return err
+	}
+	if _, err := s.execHook(s.db, `UPDATE observations SET sync_id = 'obs-' || lower(hex(randomblob(16))) WHERE sync_id IS NULL OR sync_id = ''`); err != nil {
 		return err
 	}
 
@@ -2260,13 +2584,19 @@ func (s *Store) RepairPendingSessionDirectories(project string, apply bool) ([]S
 				if decodeSyncPayload([]byte(mutation.Payload), &body) != nil || strings.TrimSpace(body.Directory) != "" || strings.TrimSpace(body.ID) == "" || body.ID != mutation.EntityKey {
 					continue
 				}
-				var localProject string
-				err := tx.QueryRow(`SELECT project FROM sessions WHERE id = ?`, body.ID).Scan(&localProject)
+				if strings.TrimSpace(body.OwnershipMode) == SessionOwnershipProjectOwned {
+					continue
+				}
+				var localProject, localMode string
+				err := tx.QueryRow(`SELECT project, ifnull(ownership_mode, '') FROM sessions WHERE id = ?`, body.ID).Scan(&localProject, &localMode)
 				if errors.Is(err, sql.ErrNoRows) {
 					continue
 				}
 				if err != nil {
 					return err
+				}
+				if strings.TrimSpace(localMode) == SessionOwnershipProjectOwned {
+					continue
 				}
 				normalizedLocalProject, _ := NormalizeProject(localProject)
 				normalizedMutationProject, _ := NormalizeProject(mutation.Project)
@@ -2521,8 +2851,30 @@ func (s *Store) evaluateCloudUpgradeLegacyMutationTx(tx *sql.Tx, mutation SyncMu
 				return blocked(UpgradeReasonBlockedLegacyMutationManual, "session payload directory conflicts with local session directory"), nil
 			}
 		}
+		if op == SyncOpUpsert && body.OwnershipMode == "" {
+			var fields map[string]json.RawMessage
+			if err := decodeSyncPayload([]byte(payload), &fields); err != nil {
+				return cloudUpgradeLegacyMutationEvaluation{}, err
+			}
+			if _, explicit := fields["ownership_mode"]; !explicit {
+				var dbMode, dbProject string
+				err := tx.QueryRow(`SELECT ifnull(ownership_mode, ''), ifnull(project, '') FROM sessions WHERE id = ?`, body.ID).Scan(&dbMode, &dbProject)
+				if err != nil && !errors.Is(err, sql.ErrNoRows) {
+					return cloudUpgradeLegacyMutationEvaluation{}, err
+				}
+				if dbMode == SessionOwnershipProjectOwned {
+					localProject, _ := NormalizeProject(dbProject)
+					if localProject != ownerProject || (body.Project != "" && body.Project != ownerProject) {
+						return blocked(UpgradeReasonBlockedLegacyMutationManual, "session payload project conflicts with local session project"), nil
+					}
+					body.OwnershipMode = dbMode
+					changed = true
+				}
+			}
+		}
 		if op == SyncOpUpsert && body.OwnershipMode == SessionOwnershipProjectOwned {
-			if err := ValidateCloudSessionDirectory([]byte(payload)); err != nil {
+			// Validate the raw directory so inferred ownership cannot turn null into blank.
+			if err := validatePulledSessionDirectoryLocal([]byte(payload)); err != nil {
 				return blocked(UpgradeReasonBlockedLegacyMutationManual, err.Error()), nil
 			}
 		}
@@ -2963,7 +3315,7 @@ const observationsFTSDefinition = `
 		type,
 		project,
 		topic_key,
-		tokenize='trigram',
+		tokenize='trigram remove_diacritics 1',
 		content='observations',
 		content_rowid='id'
 	);
@@ -2973,7 +3325,7 @@ const promptsFTSDefinition = `
 	CREATE VIRTUAL TABLE prompts_fts USING fts5(
 		content,
 		project,
-		tokenize='trigram',
+		tokenize='trigram remove_diacritics 1',
 		content='user_prompts',
 		content_rowid='id'
 	);
@@ -3038,13 +3390,14 @@ func (s *Store) migrateFTS() error {
 			return fmt.Errorf("inspect prompts fts: %w", err)
 		}
 
-		observationsRebuild := !observationsOK || !ftsTriggersMatch(tx, map[string][]string{
+		triggerDefinitions := s.readFTSTriggerDefinitions(tx)
+		observationsRebuild := !observationsOK || !ftsTriggersMatch(triggerDefinitions, map[string][]string{
 			"obs_fts_insert":        {"afterinsertonobservations", "whennew.deleted_atisnull"},
 			"obs_fts_delete":        {"beforedeleteonobservations", "whenold.deleted_atisnull", "deletefromobservations_ftswhererowid=old.id"},
 			"obs_fts_update":        {"beforeupdateonobservations", "whenold.deleted_atisnull", "deletefromobservations_ftswhererowid=old.id"},
 			"obs_fts_update_insert": {"afterupdateonobservations", "whennew.deleted_atisnull"},
 		})
-		promptsRebuild := !promptsOK || !ftsTriggersMatch(tx, map[string][]string{
+		promptsRebuild := !promptsOK || !ftsTriggersMatch(triggerDefinitions, map[string][]string{
 			"prompt_fts_insert":        {"afterinsertonuser_prompts"},
 			"prompt_fts_delete":        {"beforedeleteonuser_prompts", "deletefromprompts_ftswhererowid=old.id"},
 			"prompt_fts_update":        {"beforeupdateonuser_prompts", "deletefromprompts_ftswhererowid=old.id"},
@@ -3118,15 +3471,39 @@ func ftsTableMatches(tx *sql.Tx, table string, expectedColumns []string, content
 
 	normalized := normalizeFTSSQL(ddl)
 	return strings.Contains(normalized, "createvirtualtable"+table+"usingfts5(") &&
-		strings.Contains(normalized, "tokenize='trigram'") &&
+		strings.Contains(normalized, "tokenize='trigramremove_diacritics1'") &&
 		strings.Contains(normalized, "content='"+contentTable+"'") &&
 		strings.Contains(normalized, "content_rowid='id'"), nil
 }
 
-func ftsTriggersMatch(tx *sql.Tx, expected map[string][]string) bool {
+// readFTSTriggerDefinitions snapshots both trigger groups in the migration
+// transaction. An unreadable or partial snapshot is invalid, retaining the
+// existing mismatch-and-repair behavior for trigger inspection failures.
+func (s *Store) readFTSTriggerDefinitions(tx *sql.Tx) map[string]string {
+	rows, err := s.queryItHook(tx, `SELECT name, sql FROM sqlite_master
+		WHERE type = 'trigger' AND (name GLOB 'obs_fts_*' OR name GLOB 'prompt_fts_*')`)
+	if err != nil {
+		return nil
+	}
+	definitions := make(map[string]string, 8)
+	for rows.Next() {
+		var name, ddl string
+		if err := rows.Scan(&name, &ddl); err != nil {
+			_ = rows.Close()
+			return nil
+		}
+		definitions[name] = ddl
+	}
+	if err := closeRowsWithError(rows, rows.Err()); err != nil {
+		return nil
+	}
+	return definitions
+}
+
+func ftsTriggersMatch(definitions map[string]string, expected map[string][]string) bool {
 	for name, fragments := range expected {
-		var ddl string
-		if err := tx.QueryRow(`SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = ?`, name).Scan(&ddl); err != nil {
+		ddl, ok := definitions[name]
+		if !ok {
 			return false
 		}
 		normalized := normalizeFTSSQL(ddl)
@@ -3172,7 +3549,14 @@ func (s *Store) CreateSession(id, project, directory string) error {
 // CreateSessionWithOwnershipMode creates a session with an explicit persisted
 // ownership policy. CreateSession remains the compatibility wrapper for shared
 // runtime sessions.
-func (s *Store) CreateSessionWithOwnershipMode(id, project, directory, mode string) error {
+func (s *Store) CreateSessionWithOwnershipMode(id, project, directory, mode string, evidence ...*ProjectProvenance) error {
+	var provenance *ProjectProvenance
+	if len(evidence) != 0 {
+		provenance = evidence[0]
+	}
+	if err := provenance.Validate(); err != nil {
+		return err
+	}
 	if err := validateSessionID(id); err != nil {
 		return err
 	}
@@ -3201,6 +3585,11 @@ func (s *Store) CreateSessionWithOwnershipMode(id, project, directory, mode stri
 		if err := s.createSessionTx(tx, id, project, directory, mode); err != nil {
 			return err
 		}
+		if !found {
+			if err := captureProjectProvenanceTx(tx, "session", id, provenance); err != nil {
+				return err
+			}
+		}
 		var persisted Session
 		// sessions.project is read through ifnull() because a database upgraded from
 		// the schema where the column was nullable still carries rows that identify no
@@ -3222,6 +3611,29 @@ func (s *Store) CreateSessionWithOwnershipMode(id, project, directory, mode stri
 	})
 }
 
+// ResolveManualSession registers an independent project-owned fallback session.
+// Keep the legacy ID when possible, but never claim a session owned by another
+// project. A separate deterministic namespace avoids interpreting the hash as
+// a legacy manual-save project suffix in diagnostics and ownership backfills.
+func (s *Store) ResolveManualSession(project, directory string, evidence ...*ProjectProvenance) (string, error) {
+	project, _ = NormalizeProject(project)
+	id := manualSessionIDPrefix + project
+	err := s.CreateSessionWithOwnershipMode(id, project, directory, SessionOwnershipProjectOwned, evidence...)
+	if err == nil {
+		return id, nil
+	}
+	var conflict *SessionProjectConflictError
+	if !errors.As(err, &conflict) {
+		return "", err
+	}
+	digest := sha256.Sum256([]byte(project))
+	id = "manual-fallback-" + hex.EncodeToString(digest[:])
+	if err := s.CreateSessionWithOwnershipMode(id, project, directory, SessionOwnershipProjectOwned, evidence...); err != nil {
+		return "", err
+	}
+	return id, nil
+}
+
 // runtimeSessionLeaseDuration bounds local runtime-session liveness. It is not
 // synchronized and never changes a session's terminal state.
 const runtimeSessionLeaseDuration = "+30 minutes"
@@ -3235,14 +3647,26 @@ func (s *Store) StartSession(id, project, directory string) error {
 // lease. It preserves the existing session identity and refuses to reopen an
 // ended session; EndSession remains terminal truth.
 func (s *Store) StartSessionWithOwnershipMode(id, project, directory, mode string) error {
-	return s.startSessionRegistration(id, project, directory, mode, false, nil, false)
+	return s.startSessionRegistration(id, project, directory, mode, false, nil, false, nil, nil, nil)
+}
+
+// StartSessionWithOwnershipModeTimed records database-stage timings without
+// changing session-registration behavior.
+func (s *Store) StartSessionWithOwnershipModeTimed(id, project, directory, mode string, timings *WriteTimings) error {
+	return s.startSessionRegistration(id, project, directory, mode, false, nil, false, timings, nil, nil)
 }
 
 // ResumeSessionWithOwnershipMode atomically selects and registers a live runtime
 // identity. Ended rows remain terminal; ordinary and MCP registrations do not opt in.
 func (s *Store) ResumeSessionWithOwnershipMode(id, project, directory, mode string) (string, error) {
+	return s.ResumeSessionWithOwnershipModeTimed(id, project, directory, mode, nil)
+}
+
+// ResumeSessionWithOwnershipModeTimed records database-stage timings without
+// changing runtime-session continuation selection.
+func (s *Store) ResumeSessionWithOwnershipModeTimed(id, project, directory, mode string, timings *WriteTimings) (string, error) {
 	effective := id
-	err := s.startSessionRegistration(id, project, directory, mode, true, &effective, false)
+	err := s.startSessionRegistration(id, project, directory, mode, true, &effective, false, timings, nil, nil)
 	if err != nil {
 		return "", err
 	}
@@ -3259,8 +3683,14 @@ var ErrSessionIsolationConflict = errors.New("isolated session registration requ
 // Cloud pull or local import), because isolated registration never changes a
 // persisted ownership mode and a shared lease would accept cross-project writes.
 func (s *Store) RegisterIsolatedSession(id, project string, resume bool) (string, error) {
+	return s.RegisterIsolatedSessionTimed(id, project, resume, nil)
+}
+
+// RegisterIsolatedSessionTimed records database-stage timings without changing
+// isolated-session validation or persistence.
+func (s *Store) RegisterIsolatedSessionTimed(id, project string, resume bool, timings *WriteTimings) (string, error) {
 	effective := id
-	if err := s.startSessionRegistration(id, project, "", SessionOwnershipProjectOwned, resume, &effective, true); err != nil {
+	if err := s.startSessionRegistration(id, project, "", SessionOwnershipProjectOwned, resume, &effective, true, timings, nil, nil); err != nil {
 		return "", err
 	}
 	return effective, nil
@@ -3268,13 +3698,15 @@ func (s *Store) RegisterIsolatedSession(id, project string, resume bool) (string
 
 // sessions.id uses SQLite's default BINARY collation: ':' follows ASCII '9'.
 const continuationSessionsQuery = `SELECT id, ended_at FROM sessions WHERE id >= ? AND id < ? ORDER BY id`
+const liveContinuationSessionsQuery = `SELECT id, ended_at FROM sessions WHERE id >= ? AND id < ? AND ended_at IS NULL ORDER BY id`
 
 // continuationSessionTx selects the lowest numeric live continuation, or the
-// next ordinal after all numeric suffixes. Literal prefix comparison avoids SQL
-// wildcard interpretation. Arbitrary precision ordinals impose no restart cap.
-func continuationSessionTx(tx *sql.Tx, root string) (string, error) {
+// next ordinal after all numeric suffixes if the caller can allocate one.
+// Literal prefix comparison avoids SQL wildcard interpretation. Arbitrary
+// precision ordinals impose no restart cap.
+func continuationSessionTx(ctx context.Context, tx *sql.Tx, root string, allocate bool) (string, error) {
 	var endedAt *string
-	err := tx.QueryRow(`SELECT ended_at FROM sessions WHERE id = ?`, root).Scan(&endedAt)
+	err := tx.QueryRowContext(ctx, `SELECT ended_at FROM sessions WHERE id = ?`, root).Scan(&endedAt)
 	if errors.Is(err, sql.ErrNoRows) || (err == nil && endedAt == nil) {
 		return root, nil
 	}
@@ -3282,7 +3714,11 @@ func continuationSessionTx(tx *sql.Tx, root string) (string, error) {
 		return "", err
 	}
 	prefix := root + ":resume:"
-	rows, err := tx.Query(continuationSessionsQuery, prefix+"0", prefix+":")
+	query := liveContinuationSessionsQuery
+	if allocate {
+		query = continuationSessionsQuery
+	}
+	rows, err := tx.QueryContext(ctx, query, prefix+"0", prefix+":")
 	if err != nil {
 		return "", err
 	}
@@ -3307,7 +3743,7 @@ func continuationSessionTx(tx *sql.Tx, root string) (string, error) {
 		if !ok {
 			continue
 		}
-		if n.Cmp(max) > 0 {
+		if allocate && n.Cmp(max) > 0 {
 			max.Set(n)
 		}
 		if ended == nil && (liveOrdinal == nil || n.Cmp(liveOrdinal) < 0) {
@@ -3322,10 +3758,58 @@ func continuationSessionTx(tx *sql.Tx, root string) (string, error) {
 		// a conflict must be returned, never skipped by advancing the ordinal.
 		return liveID, nil
 	}
+	if !allocate {
+		return "", sql.ErrNoRows
+	}
 	return prefix + max.Add(max, big.NewInt(1)).String(), nil
 }
 
-func (s *Store) startSessionRegistration(id, project, directory, mode string, resume bool, effective *string, isolated bool) error {
+var errSessionRegistrationNeedsDirectory = errors.New("session registration needs directory resolution")
+
+// TryRefreshProjectOwnedSession renews a complete, live project-owned registration.
+// A false result leaves registration to the caller's normal directory-aware path.
+func (s *Store) TryRefreshProjectOwnedSession(ctx context.Context, id, project string, timings *WriteTimings) (bool, error) {
+	project, _ = NormalizeProject(project)
+	if validateSessionID(id) != nil || project == "" {
+		return false, nil
+	}
+	const eligible = `SELECT directory FROM sessions
+		WHERE id = ? AND project = ? AND ownership_mode = ? AND ended_at IS NULL
+		AND ifnull(trim(directory, ?), '') <> ''`
+	args := []any{id, project, SessionOwnershipProjectOwned, sqlWhitespaceTrimSet}
+	var directory string
+	// This read avoids reserving a writer for requests that need Git. The row
+	// can change before the writer lock is acquired, so check it again there.
+	if err := s.db.QueryRowContext(ctx, eligible, args...).Scan(&directory); err != nil || strings.TrimSpace(directory) == "" {
+		return false, ctx.Err()
+	}
+	err := s.withWriteTimings(timings, func(tx *sql.Tx) error {
+		if err := tx.QueryRowContext(ctx, eligible, args...).Scan(&directory); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return errSessionRegistrationNeedsDirectory
+			}
+			return err
+		}
+		if strings.TrimSpace(directory) == "" {
+			return errSessionRegistrationNeedsDirectory
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		// The UPSERT preserves the eligible row's nonblank identity, so
+		// there is no caller directory to resolve or identity repair to sync.
+		return s.startSessionTx(tx, id, project, "", SessionOwnershipProjectOwned)
+	})
+	if errors.Is(err, errSessionRegistrationNeedsDirectory) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
+func (s *Store) startSessionRegistration(id, project, directory, mode string, resume bool, effective *string, isolated bool, timings *WriteTimings, provenance *ProjectProvenance, managed *managedRuntimeAdmission) error {
+	if err := provenance.Validate(); err != nil {
+		return err
+	}
 	if err := validateSessionID(id); err != nil {
 		return err
 	}
@@ -3339,11 +3823,12 @@ func (s *Store) startSessionRegistration(id, project, directory, mode string, re
 
 	claimed := false
 	root := id
-	err := s.withTx(func(tx *sql.Tx) error {
+	err := s.withWriteTimings(timings, func(tx *sql.Tx) error {
 		// withTx may retry its callback. Only the outcome of a committed
 		// attempt may become the terminal response.
 		claimed = false
 		id = root
+		var resumeScope *Session
 		validateIsolation := func(sessionID string) error {
 			if !isolated {
 				return nil
@@ -3371,7 +3856,8 @@ func (s *Store) startSessionRegistration(id, project, directory, mode string, re
 			// Validate terminal root ownership before looking up any continuation.
 			// A compatible suffix cannot bypass the requested identity's owner.
 			var endedAt *string
-			err := tx.QueryRow(`SELECT ended_at FROM sessions WHERE id = ?`, root).Scan(&endedAt)
+			var rootDirectory, rootMode string
+			err := tx.QueryRow(`SELECT ended_at, ifnull(directory, ''), ifnull(ownership_mode, '') FROM sessions WHERE id = ?`, root).Scan(&endedAt, &rootDirectory, &rootMode)
 			if err != nil && !errors.Is(err, sql.ErrNoRows) {
 				return err
 			}
@@ -3386,6 +3872,12 @@ func (s *Store) startSessionRegistration(id, project, directory, mode string, re
 					}
 					return err
 				}
+				// Preserve the root's binding for new continuations, but only after
+				// validating the caller's original project and ownership request.
+				// Incomplete legacy and isolated identities retain their old paths.
+				if !isolated && owner != "" && strings.TrimSpace(rootDirectory) != "" && validSessionOwnershipMode(strings.TrimSpace(rootMode)) {
+					resumeScope = &Session{Project: owner, Directory: rootDirectory, OwnershipMode: strings.TrimSpace(rootMode)}
+				}
 				if mode == SessionOwnershipProjectOwned && owner == "" {
 					_, foreignOwner, err := foreignRecordOwnerTx(tx, root, project)
 					if err != nil {
@@ -3396,11 +3888,14 @@ func (s *Store) startSessionRegistration(id, project, directory, mode string, re
 					}
 				}
 			}
-			id, err = continuationSessionTx(tx, root)
+			id, err = continuationSessionTx(context.Background(), tx, root, true)
 			if err != nil {
 				return err
 			}
 			*effective = id
+		}
+		if managed != nil && managed.scope.EffectiveID != "" && id != managed.scope.EffectiveID {
+			return ErrRuntimeSessionEffectiveIDMismatch
 		}
 		if id != root {
 			if err := validateIsolation(id); err != nil {
@@ -3418,6 +3913,9 @@ func (s *Store) startSessionRegistration(id, project, directory, mode string, re
 				return err
 			}
 			if endedAt != nil {
+				if managed != nil {
+					return ErrSessionAlreadyEnded
+				}
 				// Preserve the same child-ownership invariant as write adoption.
 				_, foreignOwner, err := foreignRecordOwnerTx(tx, id, project)
 				if err != nil {
@@ -3467,10 +3965,29 @@ func (s *Store) startSessionRegistration(id, project, directory, mode string, re
 			if err := tx.QueryRow(`SELECT ifnull(directory, '') FROM sessions WHERE id = ?`, id).Scan(&existingDirectory); err != nil {
 				return err
 			}
-			identityRepaired = existingProject == "" || existingMode == "" || strings.TrimSpace(existingDirectory) == ""
+			identityRepaired = existingProject == "" || existingMode == "" || (existingMode != SessionOwnershipProjectOwned && strings.TrimSpace(existingDirectory) == "") || (strings.TrimSpace(existingDirectory) == "" && strings.TrimSpace(directory) != "")
 		}
-		if err := s.startSessionTx(tx, id, project, directory, mode); err != nil {
+		// Never rewrite or skip an already-selected continuation. Resolve/end
+		// still reject any existing scope mismatch rather than repairing data.
+		registrationProject, registrationDirectory, registrationMode := project, directory, mode
+		if !found && resumeScope != nil {
+			registrationProject, registrationDirectory, registrationMode = resumeScope.Project, resumeScope.Directory, resumeScope.OwnershipMode
+		}
+		if err := s.startSessionTx(tx, id, registrationProject, registrationDirectory, registrationMode); err != nil {
 			return err
+		}
+		if managed != nil {
+			selected := *managed
+			selected.scope.EffectiveID = id
+			if err := s.admitManagedRuntimeTx(tx, &selected); err != nil {
+				return err
+			}
+			managed.generation = selected.generation
+		}
+		if !found && (provenance == nil || !provenance.rootRegistrationOnly || id == root) {
+			if err := captureProjectProvenanceTx(tx, "session", id, provenance); err != nil {
+				return err
+			}
 		}
 		if !identityRepaired {
 			return nil
@@ -3506,7 +4023,25 @@ func (s *Store) startSessionRegistration(id, project, directory, mode string, re
 // ErrRuntimeSessionScopeConflict refuses runtime-root reuse outside its binding.
 var ErrRuntimeSessionScopeConflict = errors.New("runtime session scope conflict")
 
-func runtimeSessionTx(tx *sql.Tx, root, project, directory, mode string) (string, error) {
+// ErrRuntimeSessionEffectiveIDMismatch means the live session differs from the caller's expectation.
+var ErrRuntimeSessionEffectiveIDMismatch = errors.New("runtime session effective ID mismatch")
+
+var errRuntimeSessionNeedsWorktree = errors.New("runtime session needs worktree verification")
+
+func runtimeSessionTx(ctx context.Context, tx *sql.Tx, root, project, directory, mode string) (string, error) {
+	return runtimeSessionTxWithScopeCheck(ctx, tx, root, project, directory, mode, func(scope string, _ bool) error {
+		matches := projectpkg.RuntimeWorktreeDirectoryContext(ctx, scope) == projectpkg.RuntimeWorktreeDirectoryContext(ctx, directory)
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if !matches {
+			return ErrRuntimeSessionScopeConflict
+		}
+		return nil
+	})
+}
+
+func runtimeSessionTxWithScopeCheck(ctx context.Context, tx *sql.Tx, root, project, directory, mode string, checkScope func(string, bool) error) (string, error) {
 	if err := validateSessionID(root); err != nil {
 		return "", err
 	}
@@ -3520,13 +4055,16 @@ func runtimeSessionTx(tx *sql.Tx, root, project, directory, mode string) (string
 	validate := func(id string, live bool) error {
 		var owner, ownership, scope string
 		var ended *string
-		if err := tx.QueryRow(`SELECT ifnull(project, ''), ifnull(ownership_mode, ''), ifnull(directory, ''), ended_at FROM sessions WHERE id = ?`, id).Scan(&owner, &ownership, &scope, &ended); err != nil {
+		if err := tx.QueryRowContext(ctx, `SELECT ifnull(project, ''), ifnull(ownership_mode, ''), ifnull(directory, ''), ended_at FROM sessions WHERE id = ?`, id).Scan(&owner, &ownership, &scope, &ended); err != nil {
 			return err
 		}
 		owner, _ = NormalizeProject(strings.TrimSpace(owner))
 		ownership = strings.TrimSpace(ownership)
-		if sessionRegistrationProjectError(id, owner, ownership, project, mode) != nil || ownership != mode || strings.TrimSpace(directory) == "" || strings.TrimSpace(scope) == "" || projectpkg.RuntimeWorktreeDirectory(scope) != projectpkg.RuntimeWorktreeDirectory(directory) {
+		if sessionRegistrationProjectError(id, owner, ownership, project, mode) != nil || ownership != mode || strings.TrimSpace(directory) == "" || strings.TrimSpace(scope) == "" {
 			return ErrRuntimeSessionScopeConflict
+		}
+		if err := checkScope(scope, live); err != nil {
+			return err
 		}
 		if live && ended != nil {
 			return sql.ErrNoRows
@@ -3536,7 +4074,7 @@ func runtimeSessionTx(tx *sql.Tx, root, project, directory, mode string) (string
 	if err := validate(root, false); err != nil {
 		return "", err
 	}
-	id, err := continuationSessionTx(tx, root)
+	id, err := continuationSessionTx(ctx, tx, root, false)
 	if err != nil {
 		return "", err
 	}
@@ -3552,22 +4090,131 @@ func (s *Store) ResolveRuntimeSessionWithOwnershipMode(root, project, directory,
 	var id string
 	err := s.withTx(func(tx *sql.Tx) error {
 		var err error
-		id, err = runtimeSessionTx(tx, root, project, directory, mode)
+		id, err = runtimeSessionTx(context.Background(), tx, root, project, directory, mode)
 		return err
 	})
+	return id, err
+}
+
+// ResolveRuntimeSessionFromDirectoryContext resolves a caller's directory
+// before checking the stored scope. If Git confirms that the input is already
+// a worktree root, reuse that proof for two identical scopes in one snapshot.
+func (s *Store) ResolveRuntimeSessionFromDirectoryContext(ctx context.Context, root, project, directory, mode string) (string, error) {
+	resolved, found := projectpkg.InspectRuntimeWorktreeDirectory(ctx, directory)
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	if found && resolved == directory {
+		id, err := s.readRuntimeSessionSnapshot(ctx, root, project, directory, mode, func(scope string, _ bool) error {
+			if scope != directory {
+				return errRuntimeSessionNeedsWorktree
+			}
+			return nil
+		})
+		if err != errRuntimeSessionNeedsWorktree {
+			return id, err
+		}
+	}
+	return s.ResolveRuntimeSessionWithOwnershipModeContext(ctx, root, project, resolved, mode)
+}
+
+// ResolveRuntimeSessionWithOwnershipModeContext verifies filesystem scopes
+// outside SQLite and returns the live binding from the final read snapshot.
+func (s *Store) ResolveRuntimeSessionWithOwnershipModeContext(ctx context.Context, root, project, directory, mode string) (string, error) {
+	type scopeCheck struct {
+		directory string
+		effective bool
+	}
+	worktrees := make(map[string]string, 3)
+	verified := make(map[scopeCheck]bool, 2)
+	resolve := func(path string) (string, bool) {
+		if resolved, ok := worktrees[path]; ok {
+			return resolved, true
+		}
+		resolved, found := projectpkg.InspectRuntimeWorktreeDirectory(ctx, path)
+		// A Git timeout or failure may be transient. Keep the historical
+		// fallback for this comparison without caching it for the next one.
+		if found {
+			worktrees[path] = resolved
+		}
+		return resolved, found
+	}
+	for checks := 0; ; checks++ {
+		var pending scopeCheck
+		id, err := s.readRuntimeSessionSnapshot(ctx, root, project, directory, mode, func(scope string, live bool) error {
+			key := scopeCheck{directory: scope, effective: live}
+			if verified[key] {
+				return nil
+			}
+			pending = key
+			return errRuntimeSessionNeedsWorktree
+		})
+		if err != errRuntimeSessionNeedsWorktree {
+			return id, err
+		}
+		// Root scope comes first, before scanning any continuations. Reopen
+		// the snapshot after checking a scope so concurrent ends or rebinds
+		// cannot pass on an earlier SQLite view. At most two scopes can qualify.
+		if checks == 2 {
+			return "", ErrRuntimeSessionScopeConflict
+		}
+		storedRoot, storedFound := resolve(pending.directory)
+		requestedRoot, requestedFound := resolve(directory)
+		if cancellation := ctx.Err(); cancellation != nil {
+			return "", cancellation
+		}
+		if storedRoot != requestedRoot {
+			return "", ErrRuntimeSessionScopeConflict
+		}
+		verified[pending] = true
+		if storedFound && requestedFound {
+			pending.effective = !pending.effective
+			verified[pending] = true
+		}
+	}
+}
+
+func (s *Store) readRuntimeSessionSnapshot(ctx context.Context, root, project, directory, mode string, checkScope func(string, bool) error) (string, error) {
+	var id string
+	err := s.withReadTxContext(ctx, func(tx *sql.Tx) error {
+		var err error
+		id, err = runtimeSessionTxWithScopeCheck(ctx, tx, root, project, directory, mode, checkScope)
+		return err
+	})
+	if cancellation := ctx.Err(); cancellation != nil {
+		return "", cancellation
+	}
 	return id, err
 }
 
 // EndRuntimeSession resolves and ends within one writer reservation. Generic
 // EndSession retains its exact-ID behavior for all existing callers.
 func (s *Store) EndRuntimeSession(root, project, directory, mode, summary string) (string, error) {
+	return s.endRuntimeSession(root, project, directory, mode, summary, "")
+}
+
+// EndRuntimeSessionIfCurrent ends the authorized live session only if it matches expectedID.
+func (s *Store) EndRuntimeSessionIfCurrent(root, project, directory, mode, summary, expectedID string) (string, error) {
+	if err := validateSessionID(expectedID); err != nil {
+		return "", err
+	}
+	return s.endRuntimeSession(root, project, directory, mode, summary, expectedID)
+}
+
+func (s *Store) endRuntimeSession(root, project, directory, mode, summary, expectedID string) (string, error) {
 	var id string
 	err := s.withTx(func(tx *sql.Tx) error {
-		var err error
-		id, err = runtimeSessionTx(tx, root, project, directory, mode)
+		currentID, err := runtimeSessionTx(context.Background(), tx, root, project, directory, mode)
 		if err != nil {
 			return err
 		}
+		if expectedID != "" && currentID != expectedID {
+			return ErrRuntimeSessionEffectiveIDMismatch
+		}
+		if err := requireUnmanagedRuntimeCloseTx(tx, currentID); err != nil {
+			return err
+		}
+		id = currentID
 		return s.endSessionOperation(id, summary)(tx)
 	})
 	return id, err
@@ -3581,10 +4228,16 @@ func (s *Store) EndSession(id string, summary string) error {
 }
 
 func (s *Store) endSessionOperation(id, summary string) func(*sql.Tx) error {
+	return s.endSessionSummaryOperation(id, nullableString(summary))
+}
+
+// endSessionSummaryOperation also accepts a nullable persisted value so finalization
+// can preserve the legacy summary column exactly, including an empty string.
+func (s *Store) endSessionSummaryOperation(id string, summary any) func(*sql.Tx) error {
 	return func(tx *sql.Tx) error {
 		res, err := s.execHook(tx,
 			`UPDATE sessions SET ended_at = datetime('now'), summary = ? WHERE id = ?`,
-			nullableString(summary), id,
+			summary, id,
 		)
 		if err != nil {
 			return err
@@ -3623,7 +4276,12 @@ func (s *Store) endSessionOperation(id, summary string) func(*sql.Tx) error {
 }
 
 func (s *Store) GetSession(id string) (*Session, error) {
-	row := s.db.QueryRow(
+	return s.GetSessionContext(context.Background(), id)
+}
+
+// GetSessionContext reads a session using the caller's context.
+func (s *Store) GetSessionContext(ctx context.Context, id string) (*Session, error) {
+	row := s.db.QueryRowContext(ctx,
 		`SELECT id, project, ifnull(ownership_mode, ''), directory, started_at, ended_at, summary, runtime_lease_expires_at FROM sessions WHERE id = ?`, id,
 	)
 	var sess Session
@@ -3664,7 +4322,7 @@ const activeRuntimeSessionWindow = "-7 days"
 //   - A live lease suppresses unleased legacy candidates in its directory only.
 //     Where no live lease exists, preserve the legacy effective-activity window:
 //     the latest observation, falling back to started_at, must be recent.
-//   - Exclude the manual-save fallback sessions (id LIKE 'manual-save%'); those
+//   - Exclude manual-save and manual-fallback sessions; those
 //     are created by the fallback path itself and must not be resolved as "the
 //     active session", which would make resolution circular.
 //
@@ -3706,6 +4364,7 @@ func (s *Store) ActiveRuntimeSessions(project string, directories ...string) ([]
 			  AND s.directory IN (`+strings.Join(placeholders, ", ")+`)
 			  AND s.ended_at IS NULL
 			  AND s.id NOT LIKE 'manual-save%'
+			  AND s.id NOT LIKE 'manual-fallback-%'
 			GROUP BY s.id
 		), live_leased_directories AS (
 			SELECT directory
@@ -3752,6 +4411,10 @@ func (s *Store) ActiveRuntimeSessions(project string, directories ...string) ([]
 // carries rows that identify no project, so the column is read through ifnull():
 // an unscoped listing reads every session row and must not die on one of them.
 func (s *Store) RecentSessions(project string, limit int) ([]SessionSummary, error) {
+	return s.recentSessions(context.Background(), project, limit)
+}
+
+func (s *Store) recentSessions(ctx context.Context, project string, limit int) ([]SessionSummary, error) {
 	// Normalize project filter for case-insensitive matching
 	project, _ = NormalizeProject(project)
 
@@ -3776,7 +4439,7 @@ func (s *Store) RecentSessions(project string, limit int) ([]SessionSummary, err
 	query += " GROUP BY s.id ORDER BY MAX(datetime(COALESCE(o.created_at, s.started_at))) DESC, s.id DESC LIMIT ?"
 	args = append(args, limit)
 
-	rows, err := s.queryItHook(s.db, query, args...)
+	rows, err := s.queryContextSection(ctx, s.db, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -3896,10 +4559,98 @@ func ValidateObservationTitle(title string) error {
 	return nil
 }
 
-func (s *Store) AddObservation(p AddObservationParams) (int64, error) {
-	// Normalize project name (lowercase + trim) before any persistence
-	p.Project, _ = NormalizeProject(p.Project)
+// observationSaveFingerprint returns a stable, canonical fingerprint of the
+// effect-bearing inputs for an observation save. It must include every input
+// that would change the persisted state if it differed, and it must be
+// computed from normalized request fields, before resolving session ownership.
+func observationSaveFingerprint(p AddObservationParams, title, content, project, scope, topicKey string, extra ...string) string {
+	h := sha256.New()
+	var length [8]byte
+	for _, v := range append([]string{p.SessionID, p.Type, title, content, p.ToolName, project, scope, topicKey}, extra...) {
+		binary.BigEndian.PutUint64(length[:], uint64(len(v)))
+		h.Write(length[:])
+		h.Write([]byte(v))
+	}
+	return "v1:" + hex.EncodeToString(h.Sum(nil))
+}
 
+// GetObservationSaveResult returns the committed observation ID for a previous
+// observation save operation, if any. It is intended for clients that lost the
+// response and want to recover without replaying the write. A zero result with
+// a nil error means no operation was recorded. ErrObservationOperationExpired
+// means the operation is retained but its observation was deleted, so it must
+// not be replayed.
+func (s *Store) GetObservationSaveResult(operationID string) (observationID int64, err error) {
+	if operationID == "" {
+		return 0, nil
+	}
+	var nullableID sql.NullInt64
+	err = s.db.QueryRow(
+		`SELECT o.id
+		 FROM observation_save_operations AS operation
+		 LEFT JOIN observations AS o ON o.id = operation.observation_id AND o.deleted_at IS NULL
+		 WHERE operation.operation_id = ?`,
+		operationID,
+	).Scan(&nullableID)
+	if err == sql.ErrNoRows {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	if !nullableID.Valid {
+		return 0, ErrObservationOperationExpired
+	}
+	return nullableID.Int64, nil
+}
+
+// ObservationOperationRecorded is a cheap existence probe for the operation
+// ledger. It returns true when any row exists for the operation ID, including
+// tombstones left by hard deletion, so callers can short-circuit session
+// ownership pre-validation for committed operations.
+func (s *Store) ObservationOperationRecorded(operationID string) (bool, error) {
+	if operationID == "" {
+		return false, nil
+	}
+	var exists bool
+	err := s.db.QueryRow(
+		`SELECT 1 FROM observation_save_operations WHERE operation_id = ? LIMIT 1`,
+		operationID,
+	).Scan(&exists)
+	if err == sql.ErrNoRows {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// recordObservationSaveOperationTx persists the idempotent operation ledger row
+// when an operation ID was supplied, then enqueues the sync mutation for the
+// observation. It is called from every success path inside AddObservation so
+// that the ledger is written in the same transaction as the observation.
+func (s *Store) recordObservationSaveOperationTx(tx *sql.Tx, operationID, fingerprint string, observationID int64, obs *Observation) error {
+	if operationID != "" {
+		if _, err := s.execHook(tx,
+			`INSERT INTO observation_save_operations (operation_id, fingerprint, observation_id)
+				 VALUES (?, ?, ?)`,
+			operationID, fingerprint, observationID,
+		); err != nil {
+			return fmt.Errorf("record observation save operation: %w", err)
+		}
+	}
+	return s.enqueueSyncMutationTx(tx, SyncEntityObservation, obs.SyncID, SyncOpUpsert, observationPayloadFromObservation(obs))
+}
+
+// AddObservation preserves the legacy ID-only API for callers that do not need
+// to distinguish a new save from an exact operation replay.
+func (s *Store) AddObservation(p AddObservationParams) (int64, error) {
+	result, err := s.AddObservationWithResult(p)
+	return result.ID, err
+}
+
+func (s *Store) prepareObservationBody(p AddObservationParams) (string, string, error) {
 	// Strip <private>...</private> tags before persisting ANYTHING.
 	title := stripPrivateTags(p.Title)
 	content, _ := s.prepareStoredContent(p.Content)
@@ -3909,21 +4660,96 @@ func (s *Store) AddObservation(p AddObservationParams) (int64, error) {
 	// observation also enqueues a cloud upsert that the sync validators reject,
 	// which blocks every later mutation for the project (#459).
 	if err := ValidateObservationTitle(title); err != nil {
-		return 0, err
+		return "", "", err
 	}
 	if content == "" {
-		return 0, ErrObservationContentRequired
+		return "", "", ErrObservationContentRequired
 	}
+	return title, content, nil
+}
 
+// AddObservationWithResult persists an observation or returns an exact replay
+// outcome from the operation ledger in the same transaction.
+func (s *Store) AddObservationWithResult(p AddObservationParams) (AddObservationResult, error) {
+	if err := p.ProjectProvenance.Validate(); err != nil {
+		return AddObservationResult{}, err
+	}
+	p.Project, _ = NormalizeProject(p.Project)
+	title, content, err := s.prepareObservationBody(p)
+	if err != nil {
+		return AddObservationResult{}, err
+	}
+	return s.addPreparedObservation(p, title, content)
+}
+
+func (s *Store) addPreparedObservation(p AddObservationParams, title, content string) (AddObservationResult, error) {
 	scope := normalizeScope(p.Scope)
 	normHash := hashNormalized(content)
 	topicKey := normalizeTopicKey(p.TopicKey)
+	fingerprint := observationSaveFingerprint(p, title, content, p.Project, scope, topicKey)
 
 	var observationID int64
-	err := s.withTx(func(tx *sql.Tx) error {
+	replayed := false
+	err := s.withWriteTimings(p.Timings, func(tx *sql.Tx) error {
+		replayed = false
+		var managedConfirmed bool
+		if p.managedRuntime != nil {
+			if err := s.ensureManagedRuntimeWriteColumns(tx); err != nil {
+				return err
+			}
+			var err error
+			managedConfirmed, err = p.managedRuntime.intentState(tx, p.OperationID, managedObservationFingerprint(p, title, content, scope, topicKey))
+			if err != nil {
+				return err
+			}
+		}
+		// If the caller supplied an operation ID, check for a committed result first
+		// so a replay can return the original outcome without repeating mutations.
+		// The check runs inside the transaction so it races safely with concurrent
+		// commits of the same operation.
+		if p.OperationID != "" {
+			var committedID sql.NullInt64
+			var committedFingerprint string
+			err := tx.QueryRow(
+				`SELECT o.id, operation.fingerprint
+				 FROM observation_save_operations AS operation
+				 LEFT JOIN observations AS o ON o.id = operation.observation_id AND o.deleted_at IS NULL
+				 WHERE operation.operation_id = ?`,
+				p.OperationID,
+			).Scan(&committedID, &committedFingerprint)
+			if err == nil {
+				if p.managedRuntime != nil && !managedConfirmed {
+					return ErrObservationOperationConflict
+				}
+				if !strings.HasPrefix(committedFingerprint, "v1:") {
+					return ErrObservationOperationExpired
+				}
+				if committedFingerprint == fingerprint {
+					if !committedID.Valid {
+						return ErrObservationOperationExpired
+					}
+					observationID = committedID.Int64
+					replayed = true
+					return nil
+				}
+				return ErrObservationOperationConflict
+			}
+			if err != sql.ErrNoRows {
+				return err
+			}
+			if p.managedRuntime == nil {
+				if err := rejectManagedUpdateOperation(tx, p.OperationID); err != nil {
+					return err
+				}
+			}
+		}
+		if p.managedRuntime != nil {
+			if _, err := s.execHook(tx, "UPDATE managed_runtime_writes SET confirmed=1, observation_payload=NULL WHERE operation_id=?", p.OperationID); err != nil {
+				return err
+			}
+		}
 		{
-			// Settle ownership first: an unowned legacy session adopts this
-			// write's project rather than rejecting the write forever.
+			// Only a genuinely new save may adopt an unowned legacy session.
 			resolved, err := s.resolveWriteProjectTx(tx, p.SessionID, p.Project)
 			if err != nil {
 				return err
@@ -3938,10 +4764,11 @@ func (s *Store) AddObservation(p AddObservationParams) (int64, error) {
 				 WHERE topic_key = ?
 				   AND ifnull(project, '') = ifnull(?, '')
 				   AND scope = ?
+				   AND ifnull(org, '') = ifnull(?, '')
 				   AND deleted_at IS NULL
 				 ORDER BY datetime(updated_at) DESC, datetime(created_at) DESC
 				 LIMIT 1`,
-				topicKey, nullableString(p.Project), scope,
+				topicKey, nullableString(p.Project), scope, nullableString(p.Org),
 			).Scan(&existingID)
 			if err == nil {
 				// Capture the pre-overwrite state before the topic_key upsert
@@ -3960,19 +4787,22 @@ func (s *Store) AddObservation(p AddObservationParams) (int64, error) {
 					     title = ?,
 					     content = ?,
 					     tool_name = ?,
+					     org = ?,
 					     topic_key = ?,
 					     normalized_hash = ?,
 					     revision_count = revision_count + 1,
 					     last_seen_at = datetime('now'),
-					     updated_at = datetime('now')
+					     updated_at = ?
 					 WHERE id = ?`,
 					p.SessionID,
 					p.Type,
 					title,
 					content,
 					nullableString(p.ToolName),
+					nullableString(p.Org),
 					nullableString(topicKey),
 					normHash,
+					Now(),
 					existingID,
 				); err != nil {
 					return err
@@ -3982,7 +4812,7 @@ func (s *Store) AddObservation(p AddObservationParams) (int64, error) {
 					return err
 				}
 				observationID = existingID
-				return s.enqueueSyncMutationTx(tx, SyncEntityObservation, obs.SyncID, SyncOpUpsert, observationPayloadFromObservation(obs))
+				return s.recordObservationSaveOperationTx(tx, p.OperationID, fingerprint, observationID, obs)
 			}
 			if err != sql.ErrNoRows {
 				return err
@@ -3996,21 +4826,23 @@ func (s *Store) AddObservation(p AddObservationParams) (int64, error) {
 			 WHERE normalized_hash = ?
 			   AND ifnull(project, '') = ifnull(?, '')
 			   AND scope = ?
+			   AND ifnull(org, '') = ifnull(?, '')
 			   AND type = ?
 			   AND title = ?
 			   AND deleted_at IS NULL
 			   AND datetime(created_at) >= datetime('now', ?)
 			 ORDER BY created_at DESC
 			 LIMIT 1`,
-			normHash, nullableString(p.Project), scope, p.Type, title, window,
+			normHash, nullableString(p.Project), scope, nullableString(p.Org), p.Type, title, window,
 		).Scan(&existingID)
 		if err == nil {
 			if _, err := s.execHook(tx,
 				`UPDATE observations
 				 SET duplicate_count = duplicate_count + 1,
 				     last_seen_at = datetime('now'),
-				     updated_at = datetime('now')
+				     updated_at = ?
 				 WHERE id = ?`,
+				Now(),
 				existingID,
 			); err != nil {
 				return err
@@ -4020,50 +4852,30 @@ func (s *Store) AddObservation(p AddObservationParams) (int64, error) {
 				return err
 			}
 			observationID = existingID
-			return s.enqueueSyncMutationTx(tx, SyncEntityObservation, obs.SyncID, SyncOpUpsert, observationPayloadFromObservation(obs))
+			return s.recordObservationSaveOperationTx(tx, p.OperationID, fingerprint, observationID, obs)
 		}
 		if err != sql.ErrNoRows {
 			return err
 		}
 
-		syncID := newSyncID("obs")
-		res, err := s.execHook(tx,
-			`INSERT INTO observations (sync_id, session_id, type, title, content, tool_name, project, scope, topic_key, normalized_hash, revision_count, duplicate_count, last_seen_at, updated_at)
-			 VALUES (?, ?, ?, ?, ?, ?, CAST(? AS TEXT), ?, ?, ?, 1, 1, datetime('now'), datetime('now'))`,
-			syncID, p.SessionID, p.Type, title, content,
-			nullableString(p.ToolName), nullableString(p.Project), scope, nullableString(topicKey), normHash,
-		)
+		observationID, err = s.insertObservationTx(tx, p, title, content, scope, topicKey, normHash)
 		if err != nil {
 			return err
 		}
-		observationID, err = res.LastInsertId()
-		if err != nil {
+		if err := captureProjectProvenanceTx(tx, "observation", strconv.FormatInt(observationID, 10), p.ProjectProvenance); err != nil {
 			return err
-		}
-
-		// Populate review_after for types that have a configured decay offset.
-		// expires_at is intentionally NULL for all types in Phase 1.
-		// This UPDATE runs only for NEW inserts (not topic_key revisions or deduplication).
-		if months, ok := decayReviewAfterMonths[p.Type]; ok {
-			reviewAfter := time.Now().UTC().AddDate(0, months, 0).Format("2006-01-02 15:04:05")
-			if _, err := s.execHook(tx,
-				`UPDATE observations SET review_after = ? WHERE id = ?`,
-				reviewAfter, observationID,
-			); err != nil {
-				return fmt.Errorf("set review_after: %w", err)
-			}
 		}
 
 		obs, err = s.getObservationTx(tx, observationID)
 		if err != nil {
 			return err
 		}
-		return s.enqueueSyncMutationTx(tx, SyncEntityObservation, obs.SyncID, SyncOpUpsert, observationPayloadFromObservation(obs))
+		return s.recordObservationSaveOperationTx(tx, p.OperationID, fingerprint, observationID, obs)
 	})
 	if err != nil {
-		return 0, err
+		return AddObservationResult{}, err
 	}
-	return observationID, nil
+	return AddObservationResult{ID: observationID, Replayed: replayed}, nil
 }
 
 func (s *Store) RecentObservations(project, scope string, limit int) ([]Observation, error) {
@@ -4103,18 +4915,18 @@ func (s *Store) RecentObservations(project, scope string, limit int) ([]Observat
 // ContextOptions.Pinned) use the unexported pinnedObservationsLimit helper,
 // which this delegates to with limit=0 ("no LIMIT clause", i.e. unbounded).
 func (s *Store) PinnedObservations(project, scope string) ([]Observation, error) {
-	return s.pinnedObservationsLimit(project, scope, 0)
+	return s.pinnedObservationsLimit(context.Background(), project, scope, 0, false)
 }
 
 // pinnedObservationsLimit is the shared query behind PinnedObservations. A
 // limit <= 0 means "no LIMIT clause" (every pinned row, matching
 // PinnedObservations' historical unbounded behavior); a positive limit caps
 // the result via SQL LIMIT.
-func (s *Store) pinnedObservationsLimit(project, scope string, limit int) ([]Observation, error) {
+func (s *Store) pinnedObservationsLimit(ctx context.Context, project, scope string, limit int, compact bool) ([]Observation, error) {
 	project, _ = NormalizeProject(project)
 
 	query := `
-		SELECT ` + observationSelectColumns + `
+		SELECT ` + contextObservationColumns(compact) + `
 		FROM observations o
 		WHERE o.deleted_at IS NULL AND o.pinned = 1
 	`
@@ -4134,7 +4946,7 @@ func (s *Store) pinnedObservationsLimit(project, scope string, limit int) ([]Obs
 		query += " LIMIT ?"
 		args = append(args, limit)
 	}
-	return s.queryObservations(query, args...)
+	return s.queryContextObservations(ctx, s.db, query, args, compact)
 }
 
 func (s *Store) PinObservation(id int64) error {
@@ -4164,14 +4976,14 @@ func (s *Store) setObservationPinned(id int64, pinned bool) error {
 	return nil
 }
 
-func (s *Store) recentUnpinnedObservations(project, scope string, limit int) ([]Observation, error) {
+func (s *Store) recentUnpinnedObservations(ctx context.Context, project, scope string, limit int, compact bool) ([]Observation, error) {
 	project, _ = NormalizeProject(project)
 	if limit <= 0 {
 		limit = s.cfg.MaxContextResults
 	}
 
 	query := `
-		SELECT ` + observationSelectColumns + `
+		SELECT ` + contextObservationColumns(compact) + `
 		FROM observations o
 		WHERE o.deleted_at IS NULL AND o.pinned = 0
 	`
@@ -4186,10 +4998,10 @@ func (s *Store) recentUnpinnedObservations(project, scope string, limit int) ([]
 	}
 	query += " ORDER BY datetime(o.created_at) DESC, o.id DESC LIMIT ?"
 	args = append(args, limit)
-	return s.queryObservations(query, args...)
+	return s.queryContextObservations(ctx, s.db, query, args, compact)
 }
 
-func (s *Store) compactionObservations(sessionID, project string, pinned bool, limit int) ([]Observation, error) {
+func (s *Store) compactionObservations(ctx context.Context, sessionID, project string, pinned bool, limit int) ([]Observation, error) {
 	pinnedValue := 0
 	if pinned {
 		pinnedValue = 1
@@ -4204,7 +5016,7 @@ func (s *Store) compactionObservations(sessionID, project string, pinned bool, l
 		query += " LIMIT ?"
 		args = append(args, limit)
 	}
-	return s.queryObservations(query, args...)
+	return s.queryContextObservations(ctx, s.db, query, args, false)
 }
 
 // ObservationsNeedingReview returns non-deleted observations whose review_after has passed.
@@ -4234,7 +5046,7 @@ func (s *Store) ObservationsNeedingReview(project string, limit int) ([]Observat
 
 // MarkReviewed resets an observation's review_after using its type's configured decay offset.
 // Types without a decay offset return to a NULL review_after value.
-// This lifecycle reset is intentionally local-only until the sync wire format includes review_after.
+// The reset and its sync upsert are committed atomically.
 func (s *Store) MarkReviewed(id int64) error {
 	return s.markReviewed(id, "")
 }
@@ -4243,19 +5055,23 @@ func (s *Store) MarkReviewed(id int64) error {
 // remains owned by project at the mutation boundary.
 func (s *Store) MarkReviewedForProject(id int64, project string) error {
 	project, _ = NormalizeProject(project)
+	if project == "" {
+		return ErrProjectRequired
+	}
 	return s.markReviewed(id, project)
 }
 
 func (s *Store) markReviewed(id int64, project string) error {
 	return s.withTx(func(tx *sql.Tx) error {
-		query := `SELECT type FROM observations WHERE id = ? AND deleted_at IS NULL`
+		query := `SELECT type, review_after FROM observations WHERE id = ? AND deleted_at IS NULL`
 		args := []any{id}
 		if project != "" {
 			query += ` AND LOWER(project) = ?`
 			args = append(args, project)
 		}
 		var observationType string
-		err := tx.QueryRow(query, args...).Scan(&observationType)
+		var priorReviewAfter sql.NullString
+		err := tx.QueryRow(query, args...).Scan(&observationType, &priorReviewAfter)
 		if err == sql.ErrNoRows {
 			return ErrObservationNotFound
 		}
@@ -4267,8 +5083,8 @@ func (s *Store) markReviewed(id int64, project string) error {
 		if months, ok := decayReviewAfterMonths[observationType]; ok {
 			reviewAfter = time.Now().UTC().AddDate(0, months, 0).Format("2006-01-02 15:04:05")
 		}
-		update := `UPDATE observations SET review_after = ?, updated_at = datetime('now') WHERE id = ? AND deleted_at IS NULL`
-		updateArgs := []any{reviewAfter, id}
+		update := `UPDATE observations SET review_after = ?, updated_at = ? WHERE id = ? AND deleted_at IS NULL`
+		updateArgs := []any{reviewAfter, Now(), id}
 		if project != "" {
 			update += ` AND LOWER(project) = ?`
 			updateArgs = append(updateArgs, project)
@@ -4284,8 +5100,47 @@ func (s *Store) markReviewed(id int64, project string) error {
 		if affected == 0 {
 			return ErrObservationNotFound
 		}
-		return nil
+		obs, err := s.getObservationTx(tx, id)
+		if err != nil {
+			return err
+		}
+		payload := observationPayloadFromObservation(obs)
+		if obs.ReviewAfter == nil && priorReviewAfter.Valid {
+			payload.ReviewAfter = json.RawMessage("null")
+			if _, err := s.execHook(tx, `INSERT INTO review_clear_events (event_key, sync_id) VALUES (?, ?)`, newSyncID("review-clear"), obs.SyncID); err != nil {
+				return err
+			}
+		}
+		return s.enqueueSyncMutationTx(tx, SyncEntityObservation, obs.SyncID, SyncOpUpsert, payload)
 	})
+}
+
+// ReviewClearEvent is local-only intent; it is never part of cloud payloads.
+type ReviewClearEvent struct {
+	ID     int64
+	Key    string
+	SyncID string
+}
+
+// ExportReviewClearEvents returns retained events whose observation is still
+// live and undated. Restoring a date or deleting the observation suppresses it.
+func (s *Store) ExportReviewClearEvents() ([]ReviewClearEvent, error) {
+	rows, err := s.queryItHook(s.db, `SELECT e.id, e.event_key, e.sync_id FROM review_clear_events e
+		JOIN observations o ON o.sync_id = e.sync_id
+		WHERE o.review_after IS NULL AND o.deleted_at IS NULL ORDER BY e.id`)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var events []ReviewClearEvent
+	for rows.Next() {
+		var event ReviewClearEvent
+		if err := rows.Scan(&event.ID, &event.Key, &event.SyncID); err != nil {
+			return nil, err
+		}
+		events = append(events, event)
+	}
+	return events, rows.Err()
 }
 
 // ─── User Prompts ────────────────────────────────────────────────────────────
@@ -4297,6 +5152,9 @@ func (s *Store) AddPrompt(p AddPromptParams) (int64, error) {
 
 // AddPromptWithResult reports whether a prompt was inserted rather than replayed.
 func (s *Store) AddPromptWithResult(p AddPromptParams) (int64, bool, error) {
+	if err := p.ProjectProvenance.Validate(); err != nil {
+		return 0, false, err
+	}
 	p.Project, _ = NormalizeProject(p.Project)
 
 	content, _ := s.prepareStoredContent(p.Content)
@@ -4355,6 +5213,9 @@ func (s *Store) AddPromptWithResult(p AddPromptParams) (int64, bool, error) {
 			return err
 		}
 		inserted = true
+		if err := captureProjectProvenanceTx(tx, "prompt", strconv.FormatInt(promptID, 10), p.ProjectProvenance); err != nil {
+			return err
+		}
 		var createdAt string
 		if err := tx.QueryRow(`SELECT created_at FROM user_prompts WHERE id = ?`, promptID).Scan(&createdAt); err != nil {
 			return err
@@ -4471,6 +5332,9 @@ func (s *Store) LocalPromptCreationIdentity(syncID string) (session, inbox, proj
 }
 
 func (s *Store) AddPromptIfMissing(p AddPromptParams) (int64, bool, error) {
+	if err := p.ProjectProvenance.Validate(); err != nil {
+		return 0, false, err
+	}
 	p.Project, _ = NormalizeProject(p.Project)
 	content, _ := s.prepareStoredContent(p.Content)
 	if content == "" {
@@ -4520,6 +5384,9 @@ func (s *Store) AddPromptIfMissing(p AddPromptParams) (int64, bool, error) {
 			return err
 		}
 		inserted = true
+		if err := captureProjectProvenanceTx(tx, "prompt", strconv.FormatInt(promptID, 10), p.ProjectProvenance); err != nil {
+			return err
+		}
 		return s.enqueueSyncMutationTx(tx, SyncEntityPrompt, syncID, SyncOpUpsert, syncPromptPayload{
 			SyncID:    syncID,
 			SessionID: p.SessionID,
@@ -4565,6 +5432,10 @@ func truncateContent(content string, max int) string {
 }
 
 func (s *Store) RecentPrompts(project string, limit int) ([]Prompt, error) {
+	return s.recentPrompts(context.Background(), project, limit)
+}
+
+func (s *Store) recentPrompts(ctx context.Context, project string, limit int) ([]Prompt, error) {
 	// Normalize project filter for case-insensitive matching
 	project, _ = NormalizeProject(project)
 
@@ -4583,7 +5454,7 @@ func (s *Store) RecentPrompts(project string, limit int) ([]Prompt, error) {
 	query += " ORDER BY created_at DESC LIMIT ?"
 	args = append(args, limit)
 
-	rows, err := s.queryItHook(s.db, query, args...)
+	rows, err := s.queryContextSection(ctx, s.db, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -4600,12 +5471,12 @@ func (s *Store) RecentPrompts(project string, limit int) ([]Prompt, error) {
 	return results, rows.Err()
 }
 
-func (s *Store) compactionPrompts(sessionID, project string, limit int) ([]Prompt, error) {
+func (s *Store) compactionPrompts(ctx context.Context, sessionID, project string, limit int) ([]Prompt, error) {
 	if limit <= 0 {
 		limit = 10
 	}
 
-	rows, err := s.queryItHook(s.db, `
+	rows, err := s.queryContextSection(ctx, s.db, `
 		SELECT id, ifnull(sync_id, '') as sync_id, session_id, content, ifnull(project, '') as project, created_at
 		FROM user_prompts
 		WHERE session_id = ? AND LOWER(ifnull(project, '')) = ?
@@ -4628,6 +5499,9 @@ func (s *Store) compactionPrompts(sessionID, project string, limit int) ([]Promp
 }
 
 func (s *Store) SearchPrompts(query string, project string, limit int) ([]Prompt, error) {
+	if err := validateFTSQueryLength(query); err != nil {
+		return nil, err
+	}
 	if limit <= 0 {
 		limit = 10
 	}
@@ -4635,6 +5509,9 @@ func (s *Store) SearchPrompts(query string, project string, limit int) ([]Prompt
 	var sql string
 	var args []any
 	if hasShortFTSTerm(query) {
+		if err := validateShortTermFTSQuery(query); err != nil {
+			return nil, err
+		}
 		sql, args = buildPromptLIKEQuery(query, project, limit)
 	} else {
 		sql, args = buildSearchPromptsFTSQuery(sanitizeFTS(query), project, limit)
@@ -4906,126 +5783,142 @@ func (s *Store) UpdateObservation(id int64, p UpdateObservationParams) (*Observa
 }
 
 func (s *Store) updateObservation(id int64, p UpdateObservationParams, expected *string) (*Observation, error) {
+	if err := s.validateObservationUpdate(p); err != nil {
+		return nil, err
+	}
+	var updated *Observation
+	err := s.withTx(func(tx *sql.Tx) error {
+		var err error
+		updated, err = s.updateObservationTx(tx, id, p, expected)
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	return updated, nil
+}
+
+func (s *Store) validateObservationUpdate(p UpdateObservationParams) error {
 	// Admission runs before the transaction so a rejected update opens no
 	// transaction, touches no row and enqueues no sync mutation. The title is
 	// checked post-strip so redaction cannot smuggle an empty one through.
 	hasFindReplace := p.Find != nil || p.Replace != nil
 	if hasFindReplace && (p.Find == nil || p.Replace == nil) {
-		return nil, ErrObservationFindReplacePairRequired
+		return ErrObservationFindReplacePairRequired
 	}
 	if hasFindReplace && p.Content != nil {
-		return nil, ErrObservationFindReplaceContentConflict
+		return ErrObservationFindReplaceContentConflict
 	}
 	if hasFindReplace && (len(*p.Find) > s.cfg.MaxObservationLength || len(*p.Replace) > s.cfg.MaxObservationLength) {
-		return nil, ErrObservationFindReplaceInputTooLarge
+		return ErrObservationFindReplaceInputTooLarge
 	}
 	if p.Title != nil {
 		if err := ValidateObservationTitle(stripPrivateTags(*p.Title)); err != nil {
-			return nil, err
+			return err
 		}
 	}
 	if p.Content != nil && stripPrivateTags(*p.Content) == "" {
-		return nil, ErrObservationContentRequired
+		return ErrObservationContentRequired
 	}
 
+	return nil
+}
+
+func (s *Store) updateObservationTx(tx *sql.Tx, id int64, p UpdateObservationParams, expected *string) (*Observation, error) {
 	hasMetadata := p.Type != nil || p.Title != nil || p.Project != nil || p.Scope != nil || p.TopicKey != nil
-	var updated *Observation
-	err := s.withTx(func(tx *sql.Tx) error {
-		obs, err := s.getObservationTx(tx, id)
-		if errors.Is(err, sql.ErrNoRows) && expected != nil {
-			return ErrObservationNotFound
-		}
-		if err != nil {
-			return err
-		}
-
-		if err := checkExpectedObservationProject(obs, expected); err != nil {
-			return err
-		}
-
-		typ := obs.Type
-		title := obs.Title
-		content := obs.Content
-		project := derefString(obs.Project)
-		if strings.TrimSpace(project) == "" {
-			return ErrProjectRequired
-		}
-		scope := obs.Scope
-		topicKey := derefString(obs.TopicKey)
-
-		if p.Type != nil {
-			typ = *p.Type
-		}
-		if p.Title != nil {
-			title = stripPrivateTags(*p.Title)
-		}
-		if p.Content != nil {
-			content, _ = s.prepareStoredContent(*p.Content)
-		}
-		if hasFindReplace {
-			var contentNoop bool
-			content, contentNoop, err = replaceObservationContent(content, *p.Find, *p.Replace, s.cfg.MaxObservationLength)
-			if err != nil {
-				return err
-			}
-			if contentNoop && !hasMetadata {
-				updated = obs
-				return nil
-			}
-		}
-		if p.Project != nil {
-			requestedProject, _ := NormalizeProject(*p.Project)
-			if requestedProject != project {
-				return ErrObservationProjectImmutable
-			}
-		}
-		if p.Scope != nil {
-			scope = normalizeScope(*p.Scope)
-		}
-		if p.TopicKey != nil {
-			topicKey = normalizeTopicKey(*p.TopicKey)
-		}
-
-		// Capture the pre-update state when the user-visible content (title or
-		// body) actually changes (#184). Metadata-only updates (type, scope,
-		// topic_key) do not create a version entry.
-		if title != obs.Title || content != obs.Content {
-			if err := s.captureObservationVersionTx(tx, obs); err != nil {
-				return err
-			}
-		}
-
-		if _, err := s.execHook(tx,
-			`UPDATE observations
-			 SET type = ?,
-			     title = ?,
-			     content = ?,
-			     project = CAST(? AS TEXT),
-			     scope = ?,
-			     topic_key = ?,
-			     normalized_hash = ?,
-			     revision_count = revision_count + 1,
-			     updated_at = datetime('now')
-			 WHERE id = ? AND deleted_at IS NULL`,
-			typ,
-			title,
-			content,
-			nullableString(project),
-			scope,
-			nullableString(topicKey),
-			hashNormalized(content),
-			id,
-		); err != nil {
-			return err
-		}
-
-		updated, err = s.getObservationTx(tx, id)
-		if err != nil {
-			return err
-		}
-		return s.enqueueSyncMutationTx(tx, SyncEntityObservation, updated.SyncID, SyncOpUpsert, observationPayloadFromObservation(updated))
-	})
+	obs, err := s.getObservationTx(tx, id)
+	if errors.Is(err, sql.ErrNoRows) && expected != nil {
+		return nil, ErrObservationNotFound
+	}
 	if err != nil {
+		return nil, err
+	}
+
+	if err := checkExpectedObservationProject(obs, expected); err != nil {
+		return nil, err
+	}
+
+	typ := obs.Type
+	title := obs.Title
+	content := obs.Content
+	project := derefString(obs.Project)
+	if strings.TrimSpace(project) == "" {
+		return nil, ErrProjectRequired
+	}
+	scope := obs.Scope
+	topicKey := derefString(obs.TopicKey)
+
+	if p.Type != nil {
+		typ = *p.Type
+	}
+	if p.Title != nil {
+		title = stripPrivateTags(*p.Title)
+	}
+	if p.Content != nil {
+		content, _ = s.prepareStoredContent(*p.Content)
+	}
+	if p.Find != nil {
+		var contentNoop bool
+		content, contentNoop, err = replaceObservationContent(content, *p.Find, *p.Replace, s.cfg.MaxObservationLength)
+		if err != nil {
+			return nil, err
+		}
+		if contentNoop && !hasMetadata {
+			return obs, nil
+		}
+	}
+	if p.Project != nil {
+		requestedProject, _ := NormalizeProject(*p.Project)
+		if requestedProject != project {
+			return nil, ErrObservationProjectImmutable
+		}
+	}
+	if p.Scope != nil {
+		scope = normalizeScope(*p.Scope)
+	}
+	if p.TopicKey != nil {
+		topicKey = normalizeTopicKey(*p.TopicKey)
+	}
+
+	// Capture the pre-update state when the user-visible content (title or
+	// body) actually changes (#184). Metadata-only updates (type, scope,
+	// topic_key) do not create a version entry.
+	if title != obs.Title || content != obs.Content {
+		if err := s.captureObservationVersionTx(tx, obs); err != nil {
+			return nil, err
+		}
+	}
+
+	if _, err := s.execHook(tx,
+		`UPDATE observations
+		 SET type = ?,
+		     title = ?,
+		     content = ?,
+		     project = CAST(? AS TEXT),
+		     scope = ?,
+		     topic_key = ?,
+		     normalized_hash = ?,
+		     revision_count = revision_count + 1,
+		     updated_at = ?
+		 WHERE id = ? AND deleted_at IS NULL`,
+		typ,
+		title,
+		content,
+		nullableString(project),
+		scope,
+		nullableString(topicKey),
+		hashNormalized(content),
+		Now(),
+		id,
+	); err != nil {
+		return nil, err
+	}
+
+	updated, err := s.getObservationTx(tx, id)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.enqueueSyncMutationTx(tx, SyncEntityObservation, updated.SyncID, SyncOpUpsert, observationPayloadFromObservation(updated)); err != nil {
 		return nil, err
 	}
 	return updated, nil
@@ -5121,6 +6014,9 @@ func (s *Store) deleteObservation(id int64, hardDelete bool, expected *string) e
 			if err := s.recordSyncDeleteTombstoneTx(tx, SyncEntityObservation, obs.SyncID, obs.SessionID, project, deletedAt); err != nil {
 				return fmt.Errorf("record hard observation tombstone: %w", err)
 			}
+			if err := s.preserveObservationDeleteProvenanceTx(tx, syncObservationPayload{SyncID: obs.SyncID, SessionID: obs.SessionID, Project: obs.Project, DeletedAt: &deletedAt, HardDelete: true, SupersededBySyncID: obs.SupersededBySyncID}, true); err != nil {
+				return err
+			}
 			obs.Project = nullableString(project)
 			if _, err := s.execHook(tx, `DELETE FROM observations WHERE id = ?`, id); err != nil {
 				return err
@@ -5142,9 +6038,11 @@ func (s *Store) deleteObservation(id int64, hardDelete bool, expected *string) e
 		} else {
 			if _, err := s.execHook(tx,
 				`UPDATE observations
-				 SET deleted_at = datetime('now'),
-				     updated_at = datetime('now')
+				 SET deleted_at = ?,
+				     updated_at = ?
 				 WHERE id = ? AND deleted_at IS NULL`,
+				deletedAt,
+				deletedAt,
 				id,
 			); err != nil {
 				return err
@@ -5184,18 +6082,59 @@ func (s *Store) deleteObservation(id int64, hardDelete bool, expected *string) e
 // from claude-mem — agents first search, then use timeline to drill into
 // the chronological neighborhood of a result.
 
+func init() {
+	// SQLite's built-in LOWER and TRIM do not match Go's Unicode-aware
+	// EqualFold/TrimSpace semantics, which legacy project values may require.
+	if err := sqlite.RegisterDeterministicScalarFunction("engram_timeline_project_matches", 2,
+		func(_ *sqlite.FunctionContext, args []driver.Value) (driver.Value, error) {
+			stored, storedOK := args[0].(string)
+			requested, requestedOK := args[1].(string)
+			if !storedOK || !requestedOK {
+				return int64(0), nil
+			}
+			if timelineProjectMatches(stored, requested) {
+				return int64(1), nil
+			}
+			return int64(0), nil
+		}); err != nil {
+		panic(err)
+	}
+}
+
+func timelineProjectMatches(stored, requested string) bool {
+	return strings.EqualFold(strings.TrimSpace(stored), requested)
+}
+
 func (s *Store) Timeline(observationID int64, before, after int) (*TimelineResult, error) {
+	// 1. Get the focus observation
+	focus, err := s.GetObservation(observationID)
+	if err != nil {
+		return nil, fmt.Errorf("timeline: observation #%d not found: %w", observationID, err)
+	}
+
+	return s.timelineFromFocus(focus, nil, before, after)
+}
+
+// TimelineForProject checks the focus before reading its session. A nil project
+// selects all projects. Reuse the checked row for the returned timeline.
+func (s *Store) TimelineForProject(id int64, project *string, before, after int) (*TimelineResult, error) {
+	focus, err := s.GetObservation(id)
+	if err != nil {
+		return nil, errors.New("observation not found")
+	}
+	if project != nil && (focus.Project == nil || !timelineProjectMatches(*focus.Project, *project)) {
+		return nil, errors.New("observation not found in resolved project")
+	}
+	return s.timelineFromFocus(focus, project, before, after)
+}
+
+func (s *Store) timelineFromFocus(focus *Observation, project *string, before, after int) (*TimelineResult, error) {
+	observationID := focus.ID
 	if before <= 0 {
 		before = 5
 	}
 	if after <= 0 {
 		after = 5
-	}
-
-	// 1. Get the focus observation
-	focus, err := s.GetObservation(observationID)
-	if err != nil {
-		return nil, fmt.Errorf("timeline: observation #%d not found: %w", observationID, err)
 	}
 
 	// 2. Get session info
@@ -5204,16 +6143,53 @@ func (s *Store) Timeline(observationID int64, before, after int) (*TimelineResul
 		// Session might be missing for manual-save observations — non-fatal
 		session = nil
 	}
+	if session != nil && project != nil {
+		// A shared session may contain observations from several projects. Its
+		// summary and header can describe those other projects, so only expose
+		// them when both the session owner and every historical observation agree.
+		if !timelineProjectMatches(session.Project, *project) {
+			session = nil
+		} else {
+			var hasOtherProject bool
+			// idx_obs_session bounds this historical scan to one session; include
+			// deleted rows because an old foreign observation can make the summary mixed.
+			if err := s.db.QueryRow(`
+				SELECT EXISTS (
+					SELECT 1 FROM observations
+					WHERE session_id = ?
+					  AND engram_timeline_project_matches(project, ?) = 0
+				)
+			`, focus.SessionID, *project).Scan(&hasOtherProject); err != nil {
+				return nil, fmt.Errorf("timeline: session project check: %w", err)
+			}
+			if hasOtherProject {
+				session = nil
+			}
+		}
+	}
+
+	projectClause := ""
+	projectArgs := []any(nil)
+	if project != nil {
+		// Apply the same Go TrimSpace/EqualFold comparison as the focus check
+		// before LIMIT so foreign rows cannot displace neighbors.
+		projectClause = " AND engram_timeline_project_matches(project, ?) = 1"
+		projectArgs = []any{*project}
+	}
 
 	// 3. Get observations BEFORE the focus (same session, older, chronological order)
-	beforeRows, err := s.queryItHook(s.db, `
+	beforeQuery := `
 		SELECT id, session_id, type, title, content, tool_name, project,
-		       scope, topic_key, revision_count, duplicate_count, last_seen_at, created_at, updated_at, deleted_at
+		       scope, topic_key, revision_count, duplicate_count, last_seen_at, created_at, updated_at, deleted_at, superseded_by_sync_id
 		FROM observations
-		WHERE session_id = ? AND id < ? AND deleted_at IS NULL
+		WHERE session_id = ? AND id < ? AND deleted_at IS NULL` + projectClause + `
 		ORDER BY id DESC
 		LIMIT ?
-	`, focus.SessionID, observationID, before)
+	`
+	beforeArgs := []any{focus.SessionID, observationID}
+	beforeArgs = append(beforeArgs, projectArgs...)
+	beforeArgs = append(beforeArgs, before)
+	beforeRows, err := s.queryItHook(s.db, beforeQuery, beforeArgs...)
 	if err != nil {
 		return nil, fmt.Errorf("timeline: before query: %w", err)
 	}
@@ -5225,7 +6201,7 @@ func (s *Store) Timeline(observationID int64, before, after int) (*TimelineResul
 		if err := beforeRows.Scan(
 			&e.ID, &e.SessionID, &e.Type, &e.Title, &e.Content,
 			&e.ToolName, &e.Project, &e.Scope, &e.TopicKey, &e.RevisionCount, &e.DuplicateCount, &e.LastSeenAt,
-			&e.CreatedAt, &e.UpdatedAt, &e.DeletedAt,
+			&e.CreatedAt, &e.UpdatedAt, &e.DeletedAt, &e.SupersededBySyncID,
 		); err != nil {
 			return nil, err
 		}
@@ -5240,14 +6216,18 @@ func (s *Store) Timeline(observationID int64, before, after int) (*TimelineResul
 	}
 
 	// 4. Get observations AFTER the focus (same session, newer, chronological order)
-	afterRows, err := s.queryItHook(s.db, `
+	afterQuery := `
 		SELECT id, session_id, type, title, content, tool_name, project,
-		       scope, topic_key, revision_count, duplicate_count, last_seen_at, created_at, updated_at, deleted_at
+		       scope, topic_key, revision_count, duplicate_count, last_seen_at, created_at, updated_at, deleted_at, superseded_by_sync_id
 		FROM observations
-		WHERE session_id = ? AND id > ? AND deleted_at IS NULL
+		WHERE session_id = ? AND id > ? AND deleted_at IS NULL` + projectClause + `
 		ORDER BY id ASC
 		LIMIT ?
-	`, focus.SessionID, observationID, after)
+	`
+	afterArgs := []any{focus.SessionID, observationID}
+	afterArgs = append(afterArgs, projectArgs...)
+	afterArgs = append(afterArgs, after)
+	afterRows, err := s.queryItHook(s.db, afterQuery, afterArgs...)
 	if err != nil {
 		return nil, fmt.Errorf("timeline: after query: %w", err)
 	}
@@ -5259,7 +6239,7 @@ func (s *Store) Timeline(observationID int64, before, after int) (*TimelineResul
 		if err := afterRows.Scan(
 			&e.ID, &e.SessionID, &e.Type, &e.Title, &e.Content,
 			&e.ToolName, &e.Project, &e.Scope, &e.TopicKey, &e.RevisionCount, &e.DuplicateCount, &e.LastSeenAt,
-			&e.CreatedAt, &e.UpdatedAt, &e.DeletedAt,
+			&e.CreatedAt, &e.UpdatedAt, &e.DeletedAt, &e.SupersededBySyncID,
 		); err != nil {
 			return nil, err
 		}
@@ -5271,9 +6251,12 @@ func (s *Store) Timeline(observationID int64, before, after int) (*TimelineResul
 
 	// 5. Count total observations in the session for context
 	var totalInRange int
-	s.db.QueryRow(
-		"SELECT COUNT(*) FROM observations WHERE session_id = ? AND deleted_at IS NULL", focus.SessionID,
-	).Scan(&totalInRange)
+	totalQuery := `SELECT COUNT(*) FROM observations WHERE session_id = ? AND deleted_at IS NULL` + projectClause
+	totalArgs := []any{focus.SessionID}
+	totalArgs = append(totalArgs, projectArgs...)
+	if err := s.db.QueryRow(totalQuery, totalArgs...).Scan(&totalInRange); err != nil {
+		return nil, fmt.Errorf("timeline: count query: %w", err)
+	}
 
 	return &TimelineResult{
 		Focus:        *focus,
@@ -5305,6 +6288,10 @@ func (s *Store) SearchContext(ctx context.Context, query string, opts SearchOpti
 		// valid
 	default:
 		return nil, fmt.Errorf("invalid match_mode %q: must be \"all\" or \"any\"", opts.MatchMode)
+	}
+
+	if err := validateFTSQueryLength(query); err != nil {
+		return nil, err
 	}
 
 	// Normalize project filter so "Engram" finds records stored as "engram"
@@ -5339,34 +6326,36 @@ func (s *Store) SearchContext(ctx context.Context, query string, opts SearchOpti
 			tkSQL += " AND scope = ?"
 			tkArgs = append(tkArgs, normalizeScope(opts.Scope))
 		}
+		if opts.Org != "" {
+			tkSQL += " AND org = ?"
+			tkArgs = append(tkArgs, opts.Org)
+		}
 
 		tkSQL += " ORDER BY updated_at DESC LIMIT ?"
 		tkArgs = append(tkArgs, limit)
 
 		tkRows, err := s.db.QueryContext(ctx, tkSQL, tkArgs...)
 		if err == nil {
-			defer tkRows.Close()
 			for tkRows.Next() {
-				if err := ctx.Err(); err != nil {
-					return nil, err
+				if ctx.Err() != nil {
+					break
 				}
 				var sr SearchResult
 				if err := tkRows.Scan(
 					&sr.ID, &sr.SyncID, &sr.SessionID, &sr.Type, &sr.Title, &sr.Content,
-					&sr.ToolName, &sr.Project, &sr.Scope, &sr.TopicKey, &sr.RevisionCount, &sr.DuplicateCount,
-					&sr.LastSeenAt, &sr.ReviewAfter, &sr.Pinned, &sr.CreatedAt, &sr.UpdatedAt, &sr.DeletedAt,
+					&sr.ToolName, &sr.Project, &sr.Scope, &sr.Org, &sr.TopicKey, &sr.RevisionCount, &sr.DuplicateCount,
+					&sr.LastSeenAt, &sr.ReviewAfter, &sr.Pinned, &sr.CreatedAt, &sr.UpdatedAt, &sr.DeletedAt, &sr.SupersededBySyncID,
 				); err != nil {
-					if ctxErr := ctx.Err(); ctxErr != nil {
-						return nil, ctxErr
-					}
 					break
 				}
-				if err := ctx.Err(); err != nil {
-					return nil, err
+				if ctx.Err() != nil {
+					break
 				}
 				sr.Rank = -1000
 				directResults = append(directResults, sr)
 			}
+			// The full-text query needs the same connection, even if Scan stopped early.
+			_ = tkRows.Close()
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
@@ -5378,6 +6367,9 @@ func (s *Store) SearchContext(ctx context.Context, query string, opts SearchOpti
 	var sqlQ string
 	var args []any
 	if hasShortFTSTerm(query) {
+		if err := validateShortTermFTSQuery(query); err != nil {
+			return nil, err
+		}
 		sqlQ, args = buildSearchLIKEQuery(query, opts, limit)
 	} else {
 		// Build FTS5 query: "all" (default) uses AND semantics; "any" uses OR for broader recall.
@@ -5412,8 +6404,8 @@ func (s *Store) SearchContext(ctx context.Context, query string, opts SearchOpti
 		var sr SearchResult
 		if err := rows.Scan(
 			&sr.ID, &sr.SyncID, &sr.SessionID, &sr.Type, &sr.Title, &sr.Content,
-			&sr.ToolName, &sr.Project, &sr.Scope, &sr.TopicKey, &sr.RevisionCount, &sr.DuplicateCount,
-			&sr.LastSeenAt, &sr.ReviewAfter, &sr.Pinned, &sr.CreatedAt, &sr.UpdatedAt, &sr.DeletedAt,
+			&sr.ToolName, &sr.Project, &sr.Scope, &sr.Org, &sr.TopicKey, &sr.RevisionCount, &sr.DuplicateCount,
+			&sr.LastSeenAt, &sr.ReviewAfter, &sr.Pinned, &sr.CreatedAt, &sr.UpdatedAt, &sr.DeletedAt, &sr.SupersededBySyncID,
 			&sr.Rank,
 		); err != nil {
 			if ctxErr := ctx.Err(); ctxErr != nil {
@@ -5456,6 +6448,9 @@ func (s *Store) SearchPreviewsContext(ctx context.Context, query string, opts Se
 	default:
 		return nil, fmt.Errorf("invalid match_mode %q: must be \"all\" or \"any\"", opts.MatchMode)
 	}
+	if err := validateFTSQueryLength(query); err != nil {
+		return nil, err
+	}
 
 	opts.Project, _ = NormalizeProject(opts.Project)
 	limit := opts.Limit
@@ -5471,7 +6466,7 @@ func (s *Store) SearchPreviewsContext(ctx context.Context, query string, opts Se
 		tkSQL := `
 			SELECT id, ifnull(sync_id, '') as sync_id, type, title,
 			       substr(content, 1, 300) as preview, length(content) > 300 as truncated,
-			       project, topic_key, scope, review_after, pinned, created_at
+			       project, topic_key, scope, org, review_after, pinned, created_at
 			FROM observations
 			WHERE topic_key = ? AND deleted_at IS NULL
 		`
@@ -5488,26 +6483,28 @@ func (s *Store) SearchPreviewsContext(ctx context.Context, query string, opts Se
 			tkSQL += " AND scope = ?"
 			tkArgs = append(tkArgs, normalizeScope(opts.Scope))
 		}
+		if opts.Org != "" {
+			tkSQL += " AND org = ?"
+			tkArgs = append(tkArgs, opts.Org)
+		}
 		tkSQL += " ORDER BY updated_at DESC LIMIT ?"
 		tkArgs = append(tkArgs, limit)
 
 		tkRows, err := s.db.QueryContext(ctx, tkSQL, tkArgs...)
 		if err == nil {
-			defer func() { _ = tkRows.Close() }()
 			for tkRows.Next() {
-				if err := ctx.Err(); err != nil {
-					return nil, err
+				if ctx.Err() != nil {
+					break
 				}
 				var r SearchPreviewResult
 				if err := scanSearchPreviewRow(tkRows, &r, false); err != nil {
-					if ctxErr := ctx.Err(); ctxErr != nil {
-						return nil, ctxErr
-					}
 					break
 				}
 				r.Rank = -1000
 				directResults = append(directResults, r)
 			}
+			// The full-text query needs the same connection, even if Scan stopped early.
+			_ = tkRows.Close()
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
@@ -5519,6 +6516,9 @@ func (s *Store) SearchPreviewsContext(ctx context.Context, query string, opts Se
 	var sqlQ string
 	var args []any
 	if hasShortFTSTerm(query) {
+		if err := validateShortTermFTSQuery(query); err != nil {
+			return nil, err
+		}
 		sqlQ, args = buildSearchPreviewLIKEQuery(query, opts, limit)
 	} else {
 		ftsQuery := sanitizeFTS(query)
@@ -5591,13 +6591,13 @@ func buildSearchPromptsFTSQuery(ftsQuery, project string, limit int) (string, []
 
 func buildSearchFTSQuery(ftsQuery string, opts SearchOptions, limit int) (string, []any) {
 	return buildSearchFTSQueryWithColumns(`o.id, ifnull(o.sync_id, '') as sync_id, o.session_id, o.type, o.title, o.content, o.tool_name, o.project,
-	       o.scope, o.topic_key, o.revision_count, o.duplicate_count, o.last_seen_at, o.review_after, o.pinned, o.created_at, o.updated_at, o.deleted_at`, ftsQuery, opts, limit)
+	       o.scope, o.org, o.topic_key, o.revision_count, o.duplicate_count, o.last_seen_at, o.review_after, o.pinned, o.created_at, o.updated_at, o.deleted_at, o.superseded_by_sync_id`, ftsQuery, opts, limit)
 }
 
 func buildSearchPreviewFTSQuery(ftsQuery string, opts SearchOptions, limit int) (string, []any) {
 	return buildSearchFTSQueryWithColumns(`o.id, ifnull(o.sync_id, '') as sync_id, o.type, o.title,
 	       substr(o.content, 1, 300) as preview, length(o.content) > 300 as truncated,
-	       o.project, o.topic_key, o.scope, o.review_after, o.pinned, o.created_at`, ftsQuery, opts, limit)
+	       o.project, o.topic_key, o.scope, o.org, o.review_after, o.pinned, o.created_at`, ftsQuery, opts, limit)
 }
 
 func buildSearchFTSQueryWithColumns(columns, ftsQuery string, opts SearchOptions, limit int) (string, []any) {
@@ -5642,6 +6642,10 @@ func buildSearchFTSQueryWithColumns(columns, ftsQuery string, opts SearchOptions
 		sqlQ += " AND o.scope = ?"
 		args = append(args, normalizeScope(opts.Scope))
 	}
+	if opts.Org != "" {
+		sqlQ += " AND o.org = ?"
+		args = append(args, opts.Org)
+	}
 
 	sqlQ += " ORDER BY " + compositeRank + " ASC, COALESCE(NULLIF(o.sync_id, ''), printf('%020d', o.id)) ASC, o.id ASC LIMIT ?"
 	return sqlQ, append(args, limit)
@@ -5678,13 +6682,13 @@ func escapeLIKE(term string) string {
 
 func buildSearchLIKEQuery(query string, opts SearchOptions, limit int) (string, []any) {
 	return buildSearchLIKEQueryWithColumns(`o.id, ifnull(o.sync_id, '') as sync_id, o.session_id, o.type, o.title, o.content, o.tool_name, o.project,
-	       o.scope, o.topic_key, o.revision_count, o.duplicate_count, o.last_seen_at, o.review_after, o.pinned, o.created_at, o.updated_at, o.deleted_at`, query, opts, limit)
+	       o.scope, o.org, o.topic_key, o.revision_count, o.duplicate_count, o.last_seen_at, o.review_after, o.pinned, o.created_at, o.updated_at, o.deleted_at, o.superseded_by_sync_id`, query, opts, limit)
 }
 
 func buildSearchPreviewLIKEQuery(query string, opts SearchOptions, limit int) (string, []any) {
 	return buildSearchLIKEQueryWithColumns(`o.id, ifnull(o.sync_id, '') as sync_id, o.type, o.title,
 	       substr(o.content, 1, 300) as preview, length(o.content) > 300 as truncated,
-	       o.project, o.topic_key, o.scope, o.review_after, o.pinned, o.created_at`, query, opts, limit)
+	       o.project, o.topic_key, o.scope, o.org, o.review_after, o.pinned, o.created_at`, query, opts, limit)
 }
 
 func buildSearchLIKEQueryWithColumns(columns, query string, opts SearchOptions, limit int) (string, []any) {
@@ -5720,6 +6724,10 @@ func buildSearchLIKEQueryWithColumns(columns, query string, opts SearchOptions, 
 		sqlQ += " AND o.scope = ?"
 		args = append(args, normalizeScope(opts.Scope))
 	}
+	if opts.Org != "" {
+		sqlQ += " AND o.org = ?"
+		args = append(args, opts.Org)
+	}
 	sqlQ += " ORDER BY datetime(o.updated_at) DESC, o.id DESC LIMIT ?"
 	return sqlQ, append(args, limit)
 }
@@ -5748,20 +6756,50 @@ func buildPromptLIKEQuery(query, project string, limit int) (string, []any) {
 // ─── Stats ───────────────────────────────────────────────────────────────────
 
 func (s *Store) Stats() (*Stats, error) {
-	return s.statsForProject("")
+	return s.StatsContext(context.Background())
+}
+
+// StatsContext returns aggregate counts and project names with cancellation.
+func (s *Store) StatsContext(ctx context.Context) (*Stats, error) {
+	return s.statsForProject(ctx, "")
 }
 
 // StatsProject returns aggregate counts restricted to one project. Selection
 // policy belongs to callers; this method only applies the supplied scope.
 func (s *Store) StatsProject(project string) (*Stats, error) {
+	return s.StatsProjectContext(context.Background(), project)
+}
+
+// StatsProjectContext returns aggregate counts for one project with cancellation.
+func (s *Store) StatsProjectContext(ctx context.Context, project string) (*Stats, error) {
 	project, _ = NormalizeProject(project)
 	if strings.TrimSpace(project) == "" {
 		return nil, fmt.Errorf("project is required")
 	}
-	return s.statsForProject(project)
+	return s.statsForProject(ctx, project)
 }
 
-func (s *Store) statsForProject(project string) (*Stats, error) {
+func (s *Store) statsForProject(ctx context.Context, project string) (*Stats, error) {
+	stats, _, err := s.statsForProjectLimit(ctx, project, 0)
+	return stats, err
+}
+
+// ContextStats returns aggregate counts, at most maxProjects project names, and
+// the exact project total. Public Stats and StatsProject retain complete lists.
+func (s *Store) ContextStats(project string, maxProjects int) (*Stats, int, error) {
+	if maxProjects <= 0 {
+		return nil, 0, fmt.Errorf("max projects must be positive")
+	}
+	if project != "" {
+		project, _ = NormalizeProject(project)
+		if strings.TrimSpace(project) == "" {
+			return nil, 0, fmt.Errorf("project is required")
+		}
+	}
+	return s.statsForProjectLimit(context.Background(), project, maxProjects)
+}
+
+func (s *Store) statsForProjectLimit(ctx context.Context, project string, maxProjects int) (*Stats, int, error) {
 	stats := &Stats{}
 	args := []any{}
 	where := ""
@@ -5769,48 +6807,67 @@ func (s *Store) statsForProject(project string) (*Stats, error) {
 		where = " WHERE LOWER(project) = ?"
 		args = append(args, project)
 	}
-	if err := s.db.QueryRow("SELECT COUNT(*) FROM sessions"+where, args...).Scan(&stats.TotalSessions); err != nil {
-		return nil, err
+	if err := s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM sessions"+where, args...).Scan(&stats.TotalSessions); err != nil {
+		return nil, 0, err
 	}
-	if err := s.db.QueryRow("SELECT COUNT(*) FROM observations WHERE deleted_at IS NULL"+func() string {
-		if project == "" {
-			return ""
-		}
-		return " AND LOWER(project) = ?"
-	}(), args...).Scan(&stats.TotalObservations); err != nil {
-		return nil, err
+	observationsFilter := ""
+	if project != "" {
+		observationsFilter = " AND LOWER(project) = ?"
 	}
-	if err := s.db.QueryRow("SELECT COUNT(*) FROM user_prompts"+where, args...).Scan(&stats.TotalPrompts); err != nil {
-		return nil, err
+	if err := s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM observations WHERE deleted_at IS NULL"+observationsFilter, args...).Scan(&stats.TotalObservations); err != nil {
+		return nil, 0, err
+	}
+	if err := s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM user_prompts"+where, args...).Scan(&stats.TotalPrompts); err != nil {
+		return nil, 0, err
 	}
 
-	projectsQuery := "SELECT project FROM observations WHERE project IS NOT NULL AND deleted_at IS NULL"
+	projectColumns := "project"
+	if maxProjects > 0 {
+		projectColumns += ", MAX(created_at) AS latest_created_at"
+	}
+	projectsQuery := "SELECT " + projectColumns + " FROM observations WHERE project IS NOT NULL AND deleted_at IS NULL"
 	if project != "" {
 		projectsQuery += " AND LOWER(project) = ?"
 	}
 	projectsQuery += " GROUP BY project ORDER BY MAX(created_at) DESC"
-	rows, err := s.queryItHook(s.db, projectsQuery, args...)
+	if maxProjects > 0 {
+		// Retain the grouped recency order and explicitly order the outer
+		// result before LIMIT, without adding a tie-breaker.
+		// The window counts all groups before LIMIT, in the same snapshot as
+		// the returned names, without hydrating every group through the driver.
+		projectsQuery = "SELECT project, COUNT(*) OVER () FROM (" + projectsQuery + ") ORDER BY latest_created_at DESC LIMIT ?"
+		args = append(args, maxProjects)
+	}
+	rows, err := s.queryContextSection(ctx, s.db, projectsQuery, args...)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 
+	totalProjects := 0
 	for rows.Next() {
 		var projectName string
-		if err := rows.Scan(&projectName); err != nil {
+		var scanErr error
+		if maxProjects > 0 {
+			scanErr = rows.Scan(&projectName, &totalProjects)
+		} else {
+			scanErr = rows.Scan(&projectName)
+			totalProjects++
+		}
+		if scanErr != nil {
 			_ = rows.Close()
-			return nil, err
+			return nil, 0, scanErr
 		}
 		stats.Projects = append(stats.Projects, projectName)
 	}
 	if err := rows.Err(); err != nil {
 		_ = rows.Close()
-		return nil, err
+		return nil, 0, err
 	}
 	if err := rows.Close(); err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 
-	return stats, nil
+	return stats, totalProjects, nil
 }
 
 // ─── Project Existence ───────────────────────────────────────────────────────
@@ -5821,6 +6878,11 @@ func (s *Store) statsForProject(project string) (*Stats, error) {
 // The sync_enrolled_projects branch ensures a project enrolled via EnrollProject()
 // without any other data is still recognized (JC1).
 func (s *Store) ProjectExists(name string) (bool, error) {
+	return s.ProjectExistsContext(context.Background(), name)
+}
+
+// ProjectExistsContext supports cancellation while validating a project.
+func (s *Store) ProjectExistsContext(ctx context.Context, name string) (bool, error) {
 	// Use LOWER(project) = ? so legacy data stored with mixed-case names
 	// (created before project normalization was enforced on writes) is found
 	// when queried with the current normalized (lowercase) name. The caller
@@ -5836,7 +6898,7 @@ SELECT 1 FROM (
   SELECT project FROM sync_enrolled_projects WHERE LOWER(project) = ?
 ) LIMIT 1`
 	var dummy int
-	err := s.db.QueryRow(query, name, name, name, name).Scan(&dummy)
+	err := s.db.QueryRowContext(ctx, query, name, name, name, name).Scan(&dummy)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return false, nil
@@ -5862,6 +6924,9 @@ SELECT 1 FROM (
 // reproduces FormatContext's output byte-for-byte. See issue #163
 // (bounded-size injection).
 type ContextOptions struct {
+	// OlderHistory opts into a bounded overview outside the recent window.
+	OlderHistory bool
+
 	// MaxBytes caps the complete rendered context in bytes. Zero preserves the
 	// unbounded legacy output; a positive value returns at most that many bytes.
 	MaxBytes int
@@ -5896,6 +6961,11 @@ func (s *Store) FormatContext(project, scope string) (string, error) {
 // markdown block for the given project/scope, honoring the per-section caps
 // and Compact rendering in opts. See ContextOptions for the cap convention.
 func (s *Store) FormatContextWithOptions(project, scope string, opts ContextOptions) (string, error) {
+	return s.FormatContextWithOptionsContext(context.Background(), project, scope, opts)
+}
+
+// FormatContextWithOptionsContext honors cancellation for all reads used to build context.
+func (s *Store) FormatContextWithOptionsContext(ctx context.Context, project, scope string, opts ContextOptions) (string, error) {
 	var (
 		sessions     []SessionSummary
 		pinned       []Observation
@@ -5909,27 +6979,46 @@ func (s *Store) FormatContextWithOptions(project, scope string, opts ContextOpti
 		if limit == 0 {
 			limit = 5
 		}
-		if sessions, err = s.RecentSessions(project, limit); err != nil {
+		if sessions, err = s.recentSessions(ctx, project, limit); err != nil {
 			return "", err
 		}
 	}
 
-	if opts.Pinned == 0 {
-		if pinned, err = s.PinnedObservations(project, scope); err != nil {
-			return "", err
+	if opts.Pinned >= 0 {
+		limit := opts.Pinned
+		if opts.MaxBytes > 0 {
+			// Even an empty compact bullet ("- [] ****\n") costs 10 bytes.
+			// One extra row guarantees the rendered prefix exceeds the budget
+			// when more rows exist, preserving the final truncation marker.
+			byteLimit := opts.MaxBytes/len("- [] ****\n") + 1
+			if limit == 0 || limit > byteLimit {
+				limit = byteLimit
+			}
 		}
-	} else if opts.Pinned > 0 {
-		if pinned, err = s.pinnedObservationsLimit(project, scope, opts.Pinned); err != nil {
+		if pinned, err = s.pinnedObservationsLimit(ctx, project, scope, limit, opts.Compact); err != nil {
 			return "", err
 		}
 	}
 
-	if opts.Observations >= 0 {
+	var olderGroups []historyGroup
+	if opts.OlderHistory {
+		now := time.Now().UTC()
+		if s.contextHistoryNow != nil {
+			now = s.contextHistoryNow().UTC()
+		}
+		observations, olderGroups, err = s.contextHistory(ctx, project, scope, opts.Observations, now, opts.Compact)
+		if err != nil {
+			return "", err
+		}
+		if opts.Observations < 0 {
+			observations = nil
+		}
+	} else if opts.Observations >= 0 {
 		limit := opts.Observations
 		if limit == 0 {
 			limit = s.cfg.MaxContextResults
 		}
-		if observations, err = s.recentUnpinnedObservations(project, scope, limit); err != nil {
+		if observations, err = s.recentUnpinnedObservations(ctx, project, scope, limit, opts.Compact); err != nil {
 			return "", err
 		}
 	}
@@ -5939,12 +7028,12 @@ func (s *Store) FormatContextWithOptions(project, scope string, opts ContextOpti
 		if limit == 0 {
 			limit = 10
 		}
-		if prompts, err = s.RecentPrompts(project, limit); err != nil {
+		if prompts, err = s.recentPrompts(ctx, project, limit); err != nil {
 			return "", err
 		}
 	}
 
-	if len(sessions) == 0 && len(pinned) == 0 && len(observations) == 0 && len(prompts) == 0 {
+	if len(sessions) == 0 && len(pinned) == 0 && len(observations) == 0 && len(prompts) == 0 && len(olderGroups) == 0 {
 		return "", nil
 	}
 
@@ -5954,6 +7043,9 @@ func (s *Store) FormatContextWithOptions(project, scope string, opts ContextOpti
 	if len(sessions) > 0 {
 		b.WriteString("### Recent Sessions\n")
 		for _, sess := range sessions {
+			if opts.MaxBytes > 0 && b.Len() > opts.MaxBytes {
+				break
+			}
 			summary := ""
 			if sess.Summary != nil {
 				summary = fmt.Sprintf(": %s", truncate(*sess.Summary, 200))
@@ -5967,6 +7059,9 @@ func (s *Store) FormatContextWithOptions(project, scope string, opts ContextOpti
 	if len(prompts) > 0 {
 		b.WriteString("### Recent User Prompts\n")
 		for _, p := range prompts {
+			if opts.MaxBytes > 0 && b.Len() > opts.MaxBytes {
+				break
+			}
 			fmt.Fprintf(&b, "- %s: %s\n", timeutil.FormatLocal(p.CreatedAt), truncate(p.Content, 200))
 		}
 		b.WriteString("\n")
@@ -5975,6 +7070,9 @@ func (s *Store) FormatContextWithOptions(project, scope string, opts ContextOpti
 	if len(pinned) > 0 {
 		b.WriteString("### Pinned\n")
 		for _, obs := range pinned {
+			if opts.MaxBytes > 0 && b.Len() > opts.MaxBytes {
+				break
+			}
 			writeObservationBullet(&b, obs, opts.Compact)
 		}
 		b.WriteString("\n")
@@ -5983,11 +7081,24 @@ func (s *Store) FormatContextWithOptions(project, scope string, opts ContextOpti
 	if len(observations) > 0 {
 		b.WriteString("### Recent Observations\n")
 		for _, obs := range observations {
+			if opts.MaxBytes > 0 && b.Len() > opts.MaxBytes {
+				break
+			}
 			writeObservationBullet(&b, obs, opts.Compact)
 		}
 		b.WriteString("\n")
 	}
 
+	if opts.OlderHistory {
+		budget := 2048
+		if opts.MaxBytes > 0 {
+			budget = min(budget, opts.MaxBytes/4)
+		}
+		older := renderContextHistory(olderGroups, budget)
+		if older != "" {
+			return limitContextBytes(b.String(), positiveContextRemainder(opts.MaxBytes, len(older))) + older, nil
+		}
+	}
 	return limitContextBytes(b.String(), opts.MaxBytes), nil
 }
 
@@ -6021,27 +7132,27 @@ func truncateUTF8Prefix(s string, maxBytes int) string {
 
 // FormatCompactionContext returns runtime context that is strictly limited to
 // one persisted session. The session's project is derived from the store and
-// is never supplied by the caller.
-func (s *Store) FormatCompactionContext(sessionID string) (string, error) {
-	session, err := s.GetSession(sessionID)
+// is never supplied by the caller. All reads honor ctx.
+func (s *Store) FormatCompactionContext(ctx context.Context, sessionID string) (string, error) {
+	session, err := s.GetSessionContext(ctx, sessionID)
 	if err != nil {
 		return "", err
 	}
 
 	project, _ := NormalizeProject(session.Project)
 	var observationCount int
-	if err := s.db.QueryRow(`SELECT COUNT(*) FROM observations WHERE session_id = ? AND LOWER(project) = ? AND deleted_at IS NULL`, session.ID, project).Scan(&observationCount); err != nil {
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM observations WHERE session_id = ? AND LOWER(project) = ? AND deleted_at IS NULL`, session.ID, project).Scan(&observationCount); err != nil {
 		return "", err
 	}
-	pinned, err := s.compactionObservations(session.ID, project, true, 0)
+	pinned, err := s.compactionObservations(ctx, session.ID, project, true, 0)
 	if err != nil {
 		return "", err
 	}
-	observations, err := s.compactionObservations(session.ID, project, false, s.cfg.MaxContextResults)
+	observations, err := s.compactionObservations(ctx, session.ID, project, false, s.cfg.MaxContextResults)
 	if err != nil {
 		return "", err
 	}
-	prompts, err := s.compactionPrompts(session.ID, project, 10)
+	prompts, err := s.compactionPrompts(ctx, session.ID, project, 10)
 	if err != nil {
 		return "", err
 	}
@@ -6218,19 +7329,20 @@ func (s *Store) ExportLocalDeleteTombstones(project string) ([]SyncMutation, err
 		args = append(args, project)
 	}
 	mutations := make([]SyncMutation, 0)
-	rows, err := s.queryItHook(s.db, `SELECT entity, entity_key, ifnull(session_id, ''), project, deleted_at, hard_delete FROM sync_delete_tombstones WHERE entity IN (?, ?) AND `+where, append([]any{SyncEntityObservation, SyncEntitySession}, args...)...)
+	rows, err := s.queryItHook(s.db, `SELECT entity, entity_key, ifnull(session_id, ''), project, deleted_at, hard_delete, superseded_by_sync_id FROM sync_delete_tombstones WHERE entity IN (?, ?) AND `+where, append([]any{SyncEntityObservation, SyncEntitySession}, args...)...)
 	if err != nil {
 		return nil, fmt.Errorf("export local delete tombstones: %w", err)
 	}
 	for rows.Next() {
 		var entity, key, sessionID, rowProject, deletedAt string
 		var hardDelete bool
-		if err := rows.Scan(&entity, &key, &sessionID, &rowProject, &deletedAt, &hardDelete); err != nil {
+		var provenance *string
+		if err := rows.Scan(&entity, &key, &sessionID, &rowProject, &deletedAt, &hardDelete, &provenance); err != nil {
 			return nil, closeRowsWithError(rows, err)
 		}
 		var payload any
 		if entity == SyncEntityObservation {
-			payload = syncObservationPayload{SyncID: key, SessionID: sessionID, Project: nullableString(rowProject), Deleted: true, DeletedAt: &deletedAt, HardDelete: hardDelete}
+			payload = syncObservationPayload{SyncID: key, SessionID: sessionID, Project: nullableString(rowProject), Deleted: true, DeletedAt: &deletedAt, HardDelete: hardDelete, SupersededBySyncID: provenance}
 		} else {
 			payload = syncSessionPayload{ID: key, Project: rowProject, Deleted: true, DeletedAt: &deletedAt, HardDelete: hardDelete}
 		}
@@ -6533,16 +7645,28 @@ func (s *Store) Import(data *ExportData) (*ImportResult, error) {
 			if duplicateCount <= 0 {
 				duplicateCount = existing.DuplicateCount
 			}
-			if _, err := s.execHook(tx, `UPDATE observations SET session_id = ?, type = ?, title = ?, content = ?, tool_name = CAST(? AS TEXT), project = ?, scope = ?, topic_key = ?, normalized_hash = ?, revision_count = ?, duplicate_count = ?, last_seen_at = ?, review_after = ?, pinned = ?, created_at = ?, updated_at = ?, deleted_at = ? WHERE id = ?`,
-				obs.SessionID, obs.Type, obs.Title, obs.Content, obs.ToolName, obs.Project, normalizeScope(obs.Scope), nullableString(normalizeTopicKey(derefString(obs.TopicKey))), hashNormalized(obs.Content), revisionCount, duplicateCount, obs.LastSeenAt, obs.ReviewAfter, obs.Pinned, createdAt, obs.UpdatedAt, obs.DeletedAt, existing.ID); err != nil {
+			// A snapshot from before org existed (#776) omits the field
+			// entirely, decoding to nil — preserve the existing org rather
+			// than clobbering it with NULL. A snapshot that carries org
+			// (including an explicit empty string) always wins, same as
+			// every other field here.
+			org := obs.Org
+			if org == nil {
+				org = existing.Org
+			}
+			if _, err := s.execHook(tx, `UPDATE observations SET session_id = ?, type = ?, title = ?, content = ?, tool_name = CAST(? AS TEXT), project = ?, scope = ?, org = ?, topic_key = ?, normalized_hash = ?, revision_count = ?, duplicate_count = ?, last_seen_at = ?, review_after = ?, pinned = ?, created_at = ?, updated_at = ?, deleted_at = ? WHERE id = ?`,
+				obs.SessionID, obs.Type, obs.Title, obs.Content, obs.ToolName, obs.Project, normalizeScope(obs.Scope), org, nullableString(normalizeTopicKey(derefString(obs.TopicKey))), hashNormalized(obs.Content), revisionCount, duplicateCount, obs.LastSeenAt, obs.ReviewAfter, obs.Pinned, createdAt, obs.UpdatedAt, obs.DeletedAt, existing.ID); err != nil {
 				return nil, fmt.Errorf("import observation %d: %w", obs.ID, err)
+			}
+			if err := s.preserveObservationProvenanceTx(tx, syncID, obs.SupersededBySyncID); err != nil {
+				return nil, fmt.Errorf("import observation provenance: %w", err)
 			}
 			result.ObservationsUpdated++
 			continue
 		}
 		res, err := s.execHook(tx,
-			`INSERT INTO observations (sync_id, session_id, type, title, content, tool_name, project, scope, topic_key, normalized_hash, revision_count, duplicate_count, last_seen_at, review_after, pinned, created_at, updated_at, deleted_at)
-			 SELECT ?, ?, ?, ?, ?, ?, CAST(? AS TEXT), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+			`INSERT INTO observations (sync_id, session_id, type, title, content, tool_name, project, scope, org, topic_key, normalized_hash, revision_count, duplicate_count, last_seen_at, review_after, pinned, created_at, updated_at, deleted_at)
+			 SELECT ?, ?, ?, ?, ?, ?, CAST(? AS TEXT), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
 			 WHERE NOT EXISTS (SELECT 1 FROM observations WHERE sync_id = ?)`,
 			syncID,
 			obs.SessionID,
@@ -6552,6 +7676,7 @@ func (s *Store) Import(data *ExportData) (*ImportResult, error) {
 			obs.ToolName,
 			obs.Project,
 			normalizeScope(obs.Scope),
+			obs.Org,
 			nullableString(normalizeTopicKey(derefString(obs.TopicKey))),
 			hashNormalized(obs.Content),
 			maxInt(obs.RevisionCount, 1),
@@ -6568,6 +7693,9 @@ func (s *Store) Import(data *ExportData) (*ImportResult, error) {
 			return nil, fmt.Errorf("import observation %d: %w", obs.ID, err)
 		}
 		n, _ := res.RowsAffected()
+		if err := s.preserveObservationProvenanceTx(tx, syncID, obs.SupersededBySyncID); err != nil {
+			return nil, fmt.Errorf("import observation provenance: %w", err)
+		}
 		result.ObservationsImported += int(n)
 	}
 
@@ -6837,7 +7965,10 @@ func (s *Store) GetSyncedChunks() (map[string]bool, error) {
 // GetSyncedChunksForTarget returns chunk IDs tracked for a specific sync target.
 func (s *Store) GetSyncedChunksForTarget(targetKey string) (map[string]bool, error) {
 	targetKey = normalizeChunkTargetKey(targetKey)
-	rows, err := s.queryItHook(s.db, "SELECT chunk_id FROM sync_chunks WHERE target_key = ?", targetKey)
+	// Transfer one driver row so generation checks protect the read without
+	// repeating filesystem probes for every ID. Hex preserves opaque bytes:
+	// decoding chunk_id directly from JSON would replace invalid UTF-8.
+	rows, err := s.queryItHook(s.db, "SELECT json_group_array(hex(chunk_id)) FROM sync_chunks WHERE target_key = ?", targetKey)
 	if err != nil {
 		return nil, fmt.Errorf("get synced chunks: %w", err)
 	}
@@ -6845,11 +7976,21 @@ func (s *Store) GetSyncedChunksForTarget(targetKey string) (map[string]bool, err
 
 	chunks := make(map[string]bool)
 	for rows.Next() {
-		var id string
-		if err := rows.Scan(&id); err != nil {
+		var raw string
+		if err := rows.Scan(&raw); err != nil {
 			return nil, err
 		}
-		chunks[id] = true
+		var ids []string
+		if err := json.Unmarshal([]byte(raw), &ids); err != nil {
+			return nil, err
+		}
+		for _, id := range ids {
+			decoded, err := hex.DecodeString(id)
+			if err != nil {
+				return nil, err
+			}
+			chunks[string(decoded)] = true
+		}
 	}
 	return chunks, rows.Err()
 }
@@ -6871,8 +8012,29 @@ func (s *Store) RecordSyncedChunkForTarget(targetKey, chunkID string) error {
 
 // ─── Local Sync State & Mutation Journal ─────────────────────────────────────
 
+// foreignCloudProject excludes the reserved inbox, which has its own lifecycle.
+func foreignCloudProject(target string) string {
+	if target == SyncInboxTargetKey || !strings.HasPrefix(target, DefaultSyncTargetKey+":") {
+		return ""
+	}
+	return strings.TrimPrefix(target, DefaultSyncTargetKey+":")
+}
+
 func (s *Store) GetSyncState(targetKey string) (*SyncState, error) {
 	targetKey = normalizeSyncTargetKey(targetKey)
+	if project := foreignCloudProject(targetKey); project != "" {
+		enrolled, err := s.IsProjectEnrolled(project)
+		if err != nil {
+			return nil, err
+		}
+		if !enrolled {
+			state, err := s.getSyncState(targetKey)
+			if errors.Is(err, sql.ErrNoRows) {
+				return &SyncState{TargetKey: targetKey, Lifecycle: SyncLifecycleIdle}, nil
+			}
+			return state, err
+		}
+	}
 	if err := s.ensureSyncState(targetKey); err != nil {
 		return nil, err
 	}
@@ -6881,6 +8043,9 @@ func (s *Store) GetSyncState(targetKey string) (*SyncState, error) {
 
 func (s *Store) ListPendingSyncMutations(targetKey string, limit int) ([]SyncMutation, error) {
 	targetKey = normalizeSyncTargetKey(targetKey)
+	if isSyncInboxTarget(targetKey) {
+		return []SyncMutation{}, nil
+	}
 	if limit <= 0 {
 		limit = 100
 	}
@@ -6963,6 +8128,9 @@ func (s *Store) CloudSyncSummary() (CloudSyncSummary, error) {
 // sync_state counters do not determine this bound.
 func (s *Store) MaxPendingSyncMutationSeq(targetKey string) (int64, error) {
 	targetKey = normalizeSyncTargetKey(targetKey)
+	if isSyncInboxTarget(targetKey) {
+		return 0, nil
+	}
 	var seq int64
 	err := s.db.QueryRow(`
 		SELECT COALESCE(MAX(sm.seq), 0)
@@ -6975,6 +8143,9 @@ func (s *Store) MaxPendingSyncMutationSeq(targetKey string) (int64, error) {
 
 func (s *Store) ListPendingSyncMutationsAfterSeq(targetKey string, afterSeq int64, limit int) ([]SyncMutation, error) {
 	targetKey = normalizeSyncTargetKey(targetKey)
+	if isSyncInboxTarget(targetKey) {
+		return []SyncMutation{}, nil
+	}
 	if limit <= 0 {
 		limit = 100
 	}
@@ -7007,10 +8178,30 @@ func (s *Store) ListPendingSyncMutationsAfterSeq(targetKey string, afterSeq int6
 // the existing legacy validator proves cannot be repaired from local state.
 // It never acknowledges, rewrites, or deletes a mutation.
 func (s *Store) QuarantineIrreparableSyncMutations(targetKey, project string, apply bool) (SyncMutationQuarantineReport, error) {
+	report, _, err := s.quarantineIrreparableSyncMutations(targetKey, project, apply, 0, 0)
+	return report, err
+}
+
+// QuarantineIrreparableSyncMutationsPage bounds automatic validation to at most
+// 100 rows per transaction. nextSeq is zero when this scan reached its end.
+// Manual/doctor callers retain the complete operation above.
+func (s *Store) QuarantineIrreparableSyncMutationsPage(targetKey string, afterSeq int64, limit int) (SyncMutationQuarantineReport, int64, error) {
+	if limit <= 0 || limit > 100 {
+		limit = 100
+	}
+	return s.quarantineIrreparableSyncMutations(targetKey, "", true, afterSeq, limit)
+}
+
+func (s *Store) quarantineIrreparableSyncMutations(targetKey, project string, apply bool, afterSeq int64, limit int) (SyncMutationQuarantineReport, int64, error) {
 	targetKey = normalizeSyncTargetKey(targetKey)
 	project, _ = NormalizeProject(project)
 	project = strings.TrimSpace(project)
 	report := SyncMutationQuarantineReport{Project: project, Applied: apply, Actions: []SyncMutationQuarantineAction{}}
+	if isSyncInboxTarget(targetKey) {
+		return report, 0, nil
+	}
+	var nextSeq int64
+	var scanned int
 	runTx := s.withTx
 	if !apply {
 		runTx = s.withReadTx
@@ -7021,11 +8212,19 @@ func (s *Store) QuarantineIrreparableSyncMutations(targetKey, project string, ap
 		query := `SELECT seq, target_key, entity, entity_key, op, payload, source, project, occurred_at, acked_at
 			FROM sync_mutations WHERE target_key = ? AND acked_at IS NULL AND disposition = 'pending'`
 		args := []any{targetKey}
+		if limit > 0 {
+			query += ` AND seq > ?`
+			args = append(args, afterSeq)
+		}
 		if project != "" {
 			query += ` AND project = ?`
 			args = append(args, project)
 		}
 		query += ` ORDER BY seq ASC`
+		if limit > 0 {
+			query += ` LIMIT ?`
+			args = append(args, limit)
+		}
 		rows, err := s.queryItHook(tx, query, args...)
 		if err != nil {
 			return err
@@ -7036,6 +8235,8 @@ func (s *Store) QuarantineIrreparableSyncMutations(targetKey, project string, ap
 			if err := rows.Scan(&mutation.Seq, &mutation.TargetKey, &mutation.Entity, &mutation.EntityKey, &mutation.Op, &mutation.Payload, &mutation.Source, &mutation.Project, &mutation.OccurredAt, &mutation.AckedAt); err != nil {
 				return err
 			}
+			nextSeq = mutation.Seq
+			scanned++
 			evaluation, err := s.evaluateCloudUpgradeLegacyMutationTx(tx, mutation)
 			if err != nil {
 				return err
@@ -7091,9 +8292,12 @@ func (s *Store) QuarantineIrreparableSyncMutations(targetKey, project string, ap
 		return nil
 	})
 	if err != nil {
-		return SyncMutationQuarantineReport{}, fmt.Errorf("quarantine irreparable sync mutations: %w", err)
+		return SyncMutationQuarantineReport{}, 0, fmt.Errorf("quarantine irreparable sync mutations: %w", err)
 	}
-	return report, nil
+	if scanned < limit || limit == 0 {
+		nextSeq = 0
+	}
+	return report, nextSeq, nil
 }
 
 // SupersedeUnenrolledLegacyMutations retires pending local upserts only when
@@ -7113,13 +8317,8 @@ func (s *Store) SupersedeUnenrolledLegacyMutations(targetKey, project string, ap
 		query := `SELECT seq, target_key, entity, entity_key, op, payload, source, project, occurred_at, acked_at
 			FROM sync_mutations sm
 			WHERE sm.target_key = ? AND sm.acked_at IS NULL AND sm.disposition = ?
-			  AND sm.source = ? AND sm.op = ? AND sm.project != ''
-			  AND NOT EXISTS (SELECT 1 FROM sync_enrolled_projects sep WHERE sep.project = sm.project)`
+			  AND sm.source = ? AND sm.op = ? AND sm.project != ''`
 		args := []any{targetKey, SyncMutationDispositionPending, SyncSourceLocal, SyncOpUpsert}
-		if project != "" {
-			query += ` AND sm.project = ?`
-			args = append(args, project)
-		}
 		query += ` ORDER BY sm.seq ASC`
 		rows, err := s.queryItHook(tx, query, args...)
 		if err != nil {
@@ -7130,6 +8329,19 @@ func (s *Store) SupersedeUnenrolledLegacyMutations(targetKey, project string, ap
 			var mutation SyncMutation
 			if err := rows.Scan(&mutation.Seq, &mutation.TargetKey, &mutation.Entity, &mutation.EntityKey, &mutation.Op, &mutation.Payload, &mutation.Source, &mutation.Project, &mutation.OccurredAt, &mutation.AckedAt); err != nil {
 				return closeRowsWithError(rows, err)
+			}
+			// Legacy backfills retained raw project spelling. Qualify ownership
+			// and enrollment with the same identity semantics as current writers.
+			projectKey, _ := NormalizeProject(mutation.Project)
+			if projectKey == "" || (project != "" && projectKey != project) {
+				continue
+			}
+			enrolled, err := isProjectEnrolledTx(tx, projectKey)
+			if err != nil {
+				return closeRowsWithError(rows, err)
+			}
+			if enrolled {
+				continue
 			}
 			current, err := s.localMutationHasDeleteEvidenceTx(tx, mutation)
 			if err != nil {
@@ -7154,11 +8366,22 @@ func (s *Store) SupersedeUnenrolledLegacyMutations(targetKey, project string, ap
 			if !apply {
 				continue
 			}
-			changed, err := s.supersedePendingLocalUpsertTx(tx, mutation.TargetKey, mutation.Entity, mutation.EntityKey, mutation.Project, action.ReasonCode, action.Evidence)
+			// Selection proves delete evidence for this sequence, not every
+			// generation sharing the entity identity. Keep apply within that fence.
+			result, err := s.execHook(tx, `UPDATE sync_mutations
+				SET disposition = ?, disposition_reason = ?, disposition_evidence = ?, disposition_at = datetime('now')
+				WHERE target_key = ? AND seq = ? AND acked_at IS NULL
+				  AND disposition = ? AND source = ? AND op = ?`,
+				SyncMutationDispositionSuperseded, action.ReasonCode, action.Evidence,
+				mutation.TargetKey, mutation.Seq, SyncMutationDispositionPending, SyncSourceLocal, SyncOpUpsert)
 			if err != nil {
 				return err
 			}
-			if changed {
+			changed, err := result.RowsAffected()
+			if err != nil {
+				return err
+			}
+			if changed > 0 {
 				affectedProjects[mutation.Project] = struct{}{}
 			}
 		}
@@ -7186,13 +8409,64 @@ func (s *Store) localMutationHasDeleteEvidenceTx(tx *sql.Tx, mutation SyncMutati
 	switch mutation.Entity {
 	case SyncEntitySession, SyncEntityObservation:
 		err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM sync_delete_tombstones WHERE entity = ? AND entity_key = ? AND project = ? AND active = 1)`, mutation.Entity, mutation.EntityKey, mutation.Project).Scan(&exists)
-		return exists, err
+		if err != nil || exists {
+			return exists, err
+		}
 	case SyncEntityPrompt:
 		err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM prompt_tombstones WHERE sync_id = ? AND project = ?)`, mutation.EntityKey, mutation.Project).Scan(&exists)
-		return exists, err
+		if err != nil || exists {
+			return exists, err
+		}
 	default:
 		return false, nil
 	}
+	return s.projectTombstoneSupersedesMutationTx(tx, mutation)
+}
+
+// projectTombstoneSupersedesMutationTx reports whether an active hard-delete
+// tombstone for the mutation's project postdates the mutation. Only
+// mutations recorded before the project was hard-deleted carry delete
+// evidence: a project recreated under the same name journals fresh upserts
+// that must still reach the cloud.
+func (s *Store) projectTombstoneSupersedesMutationTx(tx *sql.Tx, mutation SyncMutation) (bool, error) {
+	// Project-wide evidence cannot declare a live identity deleted. Hard project
+	// deletion retains sessions referenced by another project, and legacy case
+	// variants fold to one tombstone key while staying distinct projects, so
+	// only a mutation whose entity row is gone carries delete evidence.
+	var liveQuery string
+	switch mutation.Entity {
+	case SyncEntitySession:
+		liveQuery = `SELECT EXISTS(SELECT 1 FROM sessions WHERE id = ?)`
+	case SyncEntityObservation:
+		liveQuery = `SELECT EXISTS(SELECT 1 FROM observations WHERE sync_id = ?)`
+	case SyncEntityPrompt:
+		liveQuery = `SELECT EXISTS(SELECT 1 FROM user_prompts WHERE sync_id = ?)`
+	}
+	if liveQuery != "" {
+		var live bool
+		if err := tx.QueryRow(liveQuery, mutation.EntityKey).Scan(&live); err != nil || live {
+			return false, err
+		}
+	}
+	projectKey, _ := NormalizeProject(strings.TrimSpace(mutation.Project))
+	if projectKey == "" {
+		return false, nil
+	}
+	var deletedAt string
+	var hardDelete bool
+	err := tx.QueryRow(`SELECT deleted_at, hard_delete FROM sync_delete_tombstones WHERE entity = ? AND entity_key = ? AND project = ? AND active = 1`, SyncEntityProject, projectKey, projectKey).Scan(&deletedAt, &hardDelete)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if !hardDelete {
+		return false, nil
+	}
+	occurredAt := normalizeComparableTimestamp(mutation.OccurredAt)
+	deletedAt = normalizeComparableTimestamp(deletedAt)
+	return occurredAt != "" && deletedAt != "" && occurredAt <= deletedAt, nil
 }
 
 func syncMutationSupersededEvidence(mutation SyncMutation, trigger string) (string, error) {
@@ -7241,6 +8515,9 @@ func (s *Store) refreshSupersededProjectLifecycleTx(tx *sql.Tx, project string, 
 
 func (s *Store) CountPendingNonEnrolledSyncMutations(targetKey string) ([]PendingSyncMutationProjectCount, error) {
 	targetKey = normalizeSyncTargetKey(targetKey)
+	if isSyncInboxTarget(targetKey) {
+		return []PendingSyncMutationProjectCount{}, nil
+	}
 	rows, err := s.queryItHook(s.db, `
 		SELECT sm.project, COUNT(*)
 		FROM sync_mutations sm
@@ -7273,6 +8550,9 @@ func (s *Store) CountPendingNonEnrolledSyncMutations(targetKey string) ([]Pendin
 // mutations are never skipped — they always sync regardless of enrollment.
 func (s *Store) SkipAckNonEnrolledMutations(targetKey string) (int64, error) {
 	targetKey = normalizeSyncTargetKey(targetKey)
+	if isSyncInboxTarget(targetKey) {
+		return 0, nil
+	}
 	res, err := s.execHook(s.db, `
 		UPDATE sync_mutations
 		SET acked_at = datetime('now')
@@ -7290,6 +8570,9 @@ func (s *Store) SkipAckNonEnrolledMutations(targetKey string) (int64, error) {
 }
 
 func (s *Store) AckSyncMutations(targetKey string, lastAckedSeq int64) error {
+	if isSyncInboxTarget(normalizeSyncTargetKey(targetKey)) {
+		return nil
+	}
 	if lastAckedSeq <= 0 {
 		return nil
 	}
@@ -7378,6 +8661,9 @@ func (s *Store) AckSyncMutations(targetKey string, lastAckedSeq int64) error {
 // AckSyncMutationSeqs acknowledges specific mutation sequence numbers without
 // requiring them to be contiguous.
 func (s *Store) AckSyncMutationSeqs(targetKey string, seqs []int64) error {
+	if isSyncInboxTarget(normalizeSyncTargetKey(targetKey)) {
+		return nil
+	}
 	if len(seqs) == 0 {
 		return nil
 	}
@@ -7493,7 +8779,7 @@ func (s *Store) refreshProjectSyncStateTx(tx *sql.Tx, project string) error {
 	if isSyncInboxTarget(projectTargetKey) {
 		return nil
 	}
-	state, err := s.getSyncStateTx(tx, projectTargetKey)
+	state, err := s.getSyncStateForRefreshTx(tx, projectTargetKey)
 	if err != nil {
 		return err
 	}
@@ -7601,7 +8887,7 @@ func (s *Store) applySyncLifecycleTx(tx *sql.Tx, targetKey string, pendingCount 
 	if isSyncInboxTarget(targetKey) {
 		return nil
 	}
-	state, err := s.getSyncStateTx(tx, targetKey)
+	state, err := s.getSyncStateForRefreshTx(tx, targetKey)
 	if err != nil {
 		return err
 	}
@@ -8158,6 +9444,10 @@ func (s *Store) ApplyPulledChunk(targetKey, chunkID string, mutations []SyncMuta
 // blank directories are accepted and the skip-plus-evidence quarantine ladder
 // behaves exactly as before.
 func (s *Store) ApplyPulledChunkForDomain(targetKey, chunkID string, mutations []SyncMutation, cloud bool) error {
+	return s.applyPulledChunkForDomain(targetKey, chunkID, mutations, cloud, nil)
+}
+
+func (s *Store) applyPulledChunkForDomain(targetKey, chunkID string, mutations []SyncMutation, cloud bool, evidence *ChunkDeleteEvidence) error {
 	targetKey = normalizeSyncTargetKey(targetKey)
 	chunkTargetKey := normalizeChunkTargetKey(targetKey)
 	chunkID = strings.TrimSpace(chunkID)
@@ -8175,6 +9465,9 @@ func (s *Store) ApplyPulledChunkForDomain(targetKey, chunkID string, mutations [
 			return err
 		}
 		if alreadyImported > 0 {
+			if evidence != nil {
+				return s.recordChunkDeleteEvidenceTx(tx, chunkTargetKey, chunkID, *evidence)
+			}
 			return nil
 		}
 
@@ -8189,7 +9482,7 @@ func (s *Store) ApplyPulledChunkForDomain(targetKey, chunkID string, mutations [
 			mutation.Seq = seq
 			mutation.TargetKey = targetKey
 			mutation.Source = SyncSourceRemote
-			if applyErr := s.applyPulledMutationForDomainTx(tx, mutation, cloud, targetKey, pulledChunkDirectoryAdmission(cloud)); applyErr != nil {
+			if applyErr := s.applyPulledMutationWithSessionContextTx(tx, mutation, cloud, targetKey, pulledChunkDirectoryAdmission(cloud), mutations[i+1:]); applyErr != nil {
 				if handled, err := s.recordRelationApplyFailureTx(tx, targetKey, mutation, applyErr); err != nil {
 					return fmt.Errorf("apply chunk mutation %d: %w", i, err)
 				} else if !handled {
@@ -8213,6 +9506,11 @@ func (s *Store) ApplyPulledChunkForDomain(targetKey, chunkID string, mutations [
 			chunkTargetKey, chunkID,
 		); err != nil {
 			return err
+		}
+		if evidence != nil {
+			if err := s.recordChunkDeleteEvidenceTx(tx, chunkTargetKey, chunkID, *evidence); err != nil {
+				return err
+			}
 		}
 
 		_, err = s.execHook(tx,
@@ -8523,6 +9821,10 @@ func (s *Store) RescueNullProjectOwnership(p ProjectRescueParams) (*ProjectRescu
 
 		// Plan settled — only now does anything change.
 		for _, sessionID := range plan.claim {
+			// The ownership stamp also assigns the project and counts the session.
+			if plan.stampOwnershipMode[sessionID] {
+				continue
+			}
 			if _, err := s.execHook(tx, rescueSessionQuery.updateProject, target, sessionID); err != nil {
 				return err
 			}
@@ -8588,8 +9890,8 @@ func (s *Store) RescueNullProjectOwnership(p ProjectRescueParams) (*ProjectRescu
 type rescuePlan struct {
 	// claim lists unowned sessions that will be moved to the target.
 	claim []string
-	// stampOwnershipMode identifies target-owned sessions whose blank ownership
-	// mode can be deterministically classified from their session ID.
+	// stampOwnershipMode identifies sessions owned by the target after rescue
+	// whose blank mode can be deterministically classified from their session ID.
 	stampOwnershipMode map[string]bool
 	// willOwn reports, for every session in scope, whether it belongs to the
 	// target once the plan is applied.
@@ -8643,6 +9945,9 @@ func planRescueSessionsTx(tx *sql.Tx, scope rescueSessionScope, target string, r
 			}
 			plan.claim = append(plan.claim, sessionID)
 			plan.willOwn[sessionID] = true
+			if mode == "" {
+				plan.stampOwnershipMode[sessionID] = true
+			}
 		}
 	}
 	return plan, nil
@@ -8861,7 +10166,12 @@ type ProjectNameCount struct {
 // ListProjectNames returns all distinct project names from observations,
 // ordered alphabetically. Used for fuzzy matching and consolidation.
 func (s *Store) ListProjectNames() ([]string, error) {
-	rows, err := s.queryItHook(s.db,
+	return s.ListProjectNamesContext(context.Background())
+}
+
+// ListProjectNamesContext supports cancellation while reading project names.
+func (s *Store) ListProjectNamesContext(ctx context.Context) ([]string, error) {
+	rows, err := s.queryContextSection(ctx, s.db,
 		`SELECT DISTINCT project FROM observations
 		 WHERE project IS NOT NULL AND project != '' AND deleted_at IS NULL
 		 ORDER BY project`,
@@ -8931,16 +10241,24 @@ type ProjectStats struct {
 	Directories      []string `json:"directories"` // unique directories from sessions
 }
 
-// ListProjectsWithStats returns all projects with aggregated counts.
-// Ordered by observation count descending.
-func (s *Store) ListProjectsWithStats() ([]ProjectStats, error) {
+// ListProjectsWithStats returns all projects with aggregated counts. Ordered
+// by observation count descending. When org is non-empty (#776), observation
+// counts are scoped to that org and the result set is limited to projects
+// that have at least one observation tagged with it — sessions and prompts
+// have no org axis of their own, so they only enrich projects already
+// selected by the org filter rather than reintroducing unfiltered ones.
+func (s *Store) ListProjectsWithStats(org string) ([]ProjectStats, error) {
 	// Observation counts per project
-	obsRows, err := s.queryItHook(s.db,
-		`SELECT project, COUNT(*) as cnt
+	obsQuery := `SELECT project, COUNT(*) as cnt
 		 FROM observations
-		 WHERE project IS NOT NULL AND project != '' AND deleted_at IS NULL
-		 GROUP BY project`,
-	)
+		 WHERE project IS NOT NULL AND project != '' AND deleted_at IS NULL`
+	obsArgs := []any{}
+	if org != "" {
+		obsQuery += " AND org = ?"
+		obsArgs = append(obsArgs, org)
+	}
+	obsQuery += " GROUP BY project"
+	obsRows, err := s.queryItHook(s.db, obsQuery, obsArgs...)
 	if err != nil {
 		return nil, fmt.Errorf("list projects obs: %w", err)
 	}
@@ -8996,6 +10314,11 @@ func (s *Store) ListProjectsWithStats() ([]ProjectStats, error) {
 
 	for name, sd := range sessData {
 		if statsMap[name] == nil {
+			if org != "" {
+				// This project had no observation tagged with org: skip it
+				// rather than reintroducing it via session data alone.
+				continue
+			}
 			statsMap[name] = &ProjectStats{Name: name}
 		}
 		statsMap[name].SessionCount = sd.count
@@ -9023,6 +10346,9 @@ func (s *Store) ListProjectsWithStats() ([]ProjectStats, error) {
 			return nil, err
 		}
 		if statsMap[name] == nil {
+			if org != "" {
+				continue
+			}
 			statsMap[name] = &ProjectStats{Name: name}
 		}
 		statsMap[name].PromptCount = cnt
@@ -9044,6 +10370,23 @@ func (s *Store) ListProjectsWithStats() ([]ProjectStats, error) {
 	}
 
 	return results, nil
+}
+
+// HasObservationsForProject checks for a live observation using the exact stored
+// project name, matching membership in ListProjectNames without enumerating it.
+// Sessions, prompts and enrollment alone do not establish this membership.
+func (s *Store) HasObservationsForProject(name string) (bool, error) {
+	if name == "" {
+		return false, nil
+	}
+	var exists bool
+	err := s.db.QueryRow(`SELECT EXISTS (
+		SELECT 1 FROM observations WHERE project = ? AND deleted_at IS NULL LIMIT 1
+	)`, name).Scan(&exists)
+	if err != nil {
+		return false, err
+	}
+	return exists, nil
 }
 
 // CountObservationsForProject returns the number of non-deleted observations
@@ -9090,7 +10433,7 @@ func mergeProjectEligible(source, canonical string, explicit bool) bool {
 	}
 	strip := func(name string) string {
 		return strings.Map(func(r rune) rune {
-			if r == '-' || r == '_' {
+			if r == '-' || r == '_' || r == ' ' {
 				return -1
 			}
 			return r
@@ -9119,11 +10462,10 @@ func (s *Store) PreviewExplicitProjectMerge(source, canonical string) (*Explicit
 	if canonical == ReservedInboxProjectName {
 		return nil, fmt.Errorf("reserved inbox project cannot be a merge destination")
 	}
-	// Preserve the raw legacy spelling for SQL selection. Unicode-equivalent
-	// names may normalize to the target but still identify distinct stored rows.
-	unicodeVariant := !norm.NFC.IsNormalString(strings.TrimSpace(source))
-	if canonical == "" || normalizedSource == "" || (normalizedSource == canonical && !unicodeVariant) || !mergeProjectEligible(normalizedSource, canonical, true) {
-		return nil, fmt.Errorf("source project %q must be a distinct separator variant or Unicode normalization variant of canonical project %q", source, canonical)
+	// Preserve the exact trimmed legacy spelling for SQL selection. Case and
+	// Unicode variants may normalize to the target but identify distinct rows.
+	if canonical == "" || normalizedSource == "" || strings.TrimSpace(source) == canonical || !mergeProjectEligible(normalizedSource, canonical, true) {
+		return nil, fmt.Errorf("source project %q must be a distinct legacy case, separator or Unicode normalization variant of canonical project %q", source, canonical)
 	}
 	name := strings.TrimSpace(source)
 	tx, err := s.db.BeginTx(context.Background(), &sql.TxOptions{ReadOnly: true})
@@ -9178,7 +10520,7 @@ func (s *Store) mergeProjects(sources []string, canonical string, explicit bool)
 		}
 		if !mergeProjectEligible(normalizedSource, canonical, explicit) {
 			if explicit {
-				return nil, fmt.Errorf("source project %q must normalize to canonical project %q or differ only by corresponding '-' and '_' separators", source, canonical)
+				return nil, fmt.Errorf("source project %q must normalize to canonical project %q or differ only by ASCII spaces, '-' and '_' separators", source, canonical)
 			}
 			return nil, fmt.Errorf("source project %q must normalize to canonical project %q", source, canonical)
 		}
@@ -9504,12 +10846,13 @@ func (s *Store) DeleteProject(project string, hardDelete bool) (*DeleteProjectRe
 			}
 			result.ObservationsDeleted, _ = res.RowsAffected()
 		} else {
+			deletedAt := Now()
 			res, err := s.execHook(tx, `
 				UPDATE observations
-				SET deleted_at = datetime('now'),
-				    updated_at = datetime('now')
+				SET deleted_at = ?,
+				    updated_at = ?
 				WHERE project = ? AND deleted_at IS NULL
-			`, project)
+			`, deletedAt, deletedAt, project)
 			if err != nil {
 				return fmt.Errorf("delete project: soft-delete observations: %w", err)
 			}
@@ -9536,6 +10879,15 @@ func (s *Store) DeleteProject(project string, hardDelete bool) (*DeleteProjectRe
 				return fmt.Errorf("delete project: delete sessions: %w", err)
 			}
 			result.SessionsDeleted, _ = res.RowsAffected()
+
+			// 4. Record the project delete tombstone. Without it, queued
+			//    mutations for this project keep no delete evidence to
+			//    supersede against and stay pending forever (doctor remains
+			//    blocked on sync_mutation_required_fields).
+			normalizedProject, _ := NormalizeProject(project)
+			if err := s.recordSyncDeleteTombstoneTx(tx, SyncEntityProject, normalizedProject, "", project, Now()); err != nil {
+				return fmt.Errorf("delete project: record project tombstone: %w", err)
+			}
 		}
 
 		return nil
@@ -9549,29 +10901,54 @@ func (s *Store) DeleteProject(project string, hardDelete bool) (*DeleteProjectRe
 // ─── Helpers ─────────────────────────────────────────────────────────────────
 
 func (s *Store) withTx(fn func(tx *sql.Tx) error) error {
+	return s.withWriteTimings(nil, fn)
+}
+
+func (s *Store) withWriteTimings(timings *WriteTimings, fn func(tx *sql.Tx) error) error {
 	return withSQLiteWriteRetry(func() error {
+		if timings != nil {
+			timings.Attempts++
+		}
+		started := time.Now()
 		tx, err := s.beginTxHook()
+		if timings != nil {
+			timings.ConnectionWait += time.Since(started)
+		}
 		if err != nil {
 			return err
 		}
 		defer tx.Rollback()
-		if err := fn(tx); err != nil {
+		started = time.Now()
+		err = fn(tx)
+		if timings != nil {
+			timings.Transaction += time.Since(started)
+		}
+		if err != nil {
 			return err
 		}
-		return s.commitHook(tx)
+		started = time.Now()
+		err = s.commitHook(tx)
+		if timings != nil {
+			timings.Commit += time.Since(started)
+		}
+		return err
 	})
 }
 
 // modernc.org/sqlite v1.45.0 maps ReadOnly to deferred BEGIN, overriding
 // storeDSN's _txlock=immediate. Read-only planners therefore do not reserve a
 // writer lock; writable paths continue to use withTx.
-func (s *Store) withReadTx(fn func(tx *sql.Tx) error) (err error) {
-	tx, err := s.db.BeginTx(context.Background(), &sql.TxOptions{ReadOnly: true})
+func (s *Store) withReadTx(fn func(tx *sql.Tx) error) error {
+	return s.withReadTxContext(context.Background(), fn)
+}
+
+func (s *Store) withReadTxContext(ctx context.Context, fn func(tx *sql.Tx) error) (err error) {
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return err
 	}
 	defer func() {
-		if rollbackErr := tx.Rollback(); rollbackErr != nil {
+		if rollbackErr := tx.Rollback(); rollbackErr != nil && (!errors.Is(rollbackErr, sql.ErrTxDone) || ctx.Err() == nil) {
 			if err != nil {
 				err = errors.Join(err, rollbackErr)
 			} else {
@@ -9602,13 +10979,19 @@ func isRetryableSQLiteLockError(err error) bool {
 	if err == nil {
 		return false
 	}
-	var sqliteErr *sqlite.Error
-	if errors.As(err, &sqliteErr) {
-		primaryCode := sqliteErr.Code() & 0xff
+	if primaryCode, ok := sqlitePrimaryErrorCode(err); ok {
 		return primaryCode == sqlitePrimaryBusy || primaryCode == sqlitePrimaryLocked
 	}
 	msg := strings.ToLower(err.Error())
 	return strings.Contains(msg, "database is locked") || strings.Contains(msg, "database is busy") || strings.Contains(msg, "sqlite_busy") || strings.Contains(msg, "sqlite_locked")
+}
+
+func sqlitePrimaryErrorCode(err error) (int, bool) {
+	var sqliteErr *sqlite.Error
+	if errors.As(err, &sqliteErr) {
+		return sqliteErr.Code() & 0xff, true
+	}
+	return 0, false
 }
 
 func (s *Store) createSessionTx(tx *sql.Tx, id, project, directory, mode string) error {
@@ -9824,12 +11207,32 @@ func (s *Store) getSyncState(targetKey string) (*SyncState, error) {
 	return &state, nil
 }
 
+// Explicit operational writes retain their state even before enrollment.
 func (s *Store) getSyncStateTx(tx *sql.Tx, targetKey string) (*SyncState, error) {
-	if _, err := s.execHook(tx,
-		`INSERT OR IGNORE INTO sync_state (target_key, lifecycle, updated_at) VALUES (?, ?, datetime('now'))`,
-		targetKey, SyncLifecycleIdle,
-	); err != nil {
-		return nil, err
+	return s.syncStateTx(tx, targetKey, true)
+}
+
+// Refreshes may update existing diagnostics, but never mint an unenrolled target.
+func (s *Store) getSyncStateForRefreshTx(tx *sql.Tx, targetKey string) (*SyncState, error) {
+	allowInsert := true
+	if project := foreignCloudProject(targetKey); project != "" {
+		enrolled, err := isProjectEnrolledTx(tx, project)
+		if err != nil {
+			return nil, err
+		}
+		allowInsert = enrolled
+	}
+	return s.syncStateTx(tx, targetKey, allowInsert)
+}
+
+func (s *Store) syncStateTx(tx *sql.Tx, targetKey string, allowInsert bool) (*SyncState, error) {
+	if allowInsert {
+		if _, err := s.execHook(tx,
+			`INSERT OR IGNORE INTO sync_state (target_key, lifecycle, updated_at) VALUES (?, ?, datetime('now'))`,
+			targetKey, SyncLifecycleIdle,
+		); err != nil {
+			return nil, err
+		}
 	}
 	row := tx.QueryRow(`
 		SELECT target_key, lifecycle, last_enqueued_seq, last_acked_seq, last_pulled_seq,
@@ -9837,6 +11240,9 @@ func (s *Store) getSyncStateTx(tx *sql.Tx, targetKey string) (*SyncState, error)
 		FROM sync_state WHERE target_key = ?`, targetKey)
 	var state SyncState
 	if err := row.Scan(&state.TargetKey, &state.Lifecycle, &state.LastEnqueuedSeq, &state.LastAckedSeq, &state.LastPulledSeq, &state.ConsecutiveFailures, &state.BackoffUntil, &state.LeaseOwner, &state.LeaseUntil, &state.ReasonCode, &state.ReasonMessage, &state.LastError, &state.LastSuccessAt, &state.UpdatedAt); err != nil {
+		if !allowInsert && errors.Is(err, sql.ErrNoRows) {
+			return &SyncState{TargetKey: targetKey, Lifecycle: SyncLifecycleIdle}, nil
+		}
 		return nil, err
 	}
 	return &state, nil
@@ -9866,17 +11272,25 @@ func backfillMutationSource(source []string) string {
 }
 
 func syncDeleteTombstoneNeedsBackfill(alias string) string {
-	return fmt.Sprintf(`%[1]s.active = 1 AND %[1]s.last_remote_mutation_seq IS NULL AND NOT EXISTS (
+	// Restrict to the entities sync_mutations can journal ('observation',
+	// 'session'). Project-level tombstones carry delete evidence only and have
+	// no transportable delete mutation, so they must never look like missing
+	// backfill work.
+	return fmt.Sprintf(`%[1]s.active = 1 AND %[1]s.entity IN ('observation', 'session') AND %[1]s.last_remote_mutation_seq IS NULL AND NOT EXISTS (
 		SELECT 1 FROM sync_mutations sm WHERE sm.target_key = ? AND sm.entity = %[1]s.entity
-		AND sm.entity_key = %[1]s.entity_key AND sm.op = ? AND sm.source = ? AND sm.acked_at IS NULL AND sm.disposition IN ('pending', 'quarantined')
+		AND sm.entity_key = %[1]s.entity_key AND sm.op = ? AND sm.source = ? AND sm.disposition IN ('pending', 'quarantined')
+		AND sm.seq > %[1]s.last_mutation_seq
 	)`, alias)
 }
 
 // recordSyncDeleteTombstoneTx preserves delete intent for entities whose local
 // row is physically removed. Prompt tombstones predate this table and retain
-// their own identity and stale-upsert semantics.
+// their own identity and stale-upsert semantics. Project tombstones (entity
+// 'project', entity_key = normalized project name) record whole-project delete
+// evidence; sync_mutations never journals 'project' rows, so backfill scans
+// must keep skipping them (see syncDeleteTombstoneNeedsBackfill).
 func (s *Store) recordSyncDeleteTombstoneTx(tx *sql.Tx, entity, entityKey, sessionID, project, deletedAt string) error {
-	if entity != SyncEntitySession && entity != SyncEntityObservation {
+	if entity != SyncEntitySession && entity != SyncEntityObservation && entity != SyncEntityProject {
 		return fmt.Errorf("unsupported sync delete tombstone entity %q", entity)
 	}
 	entityKey = strings.TrimSpace(entityKey)
@@ -9932,6 +11346,28 @@ func (s *Store) localUpsertBlockedByTombstoneTx(tx *sql.Tx, entity, entityKey, g
 	generation = normalizeComparableTimestamp(generation)
 	deletedAt = normalizeComparableTimestamp(deletedAt)
 	return generation != "" && deletedAt != "" && generation <= deletedAt, nil
+}
+
+// A local snapshot may restore a soft-deleted row only when its generation
+// proves it is newer than the deletion. Cloud replication orders by sequence
+// instead and does not use this timestamp admission rule.
+func (s *Store) localObservationRestoreBlockedTx(tx *sql.Tx, syncID, generation string) (bool, error) {
+	var deletedAt sql.NullString
+	// Match the latest-row identity used by getObservationBySyncIDTx, including
+	// legacy databases where sync_id is indexed but not unique.
+	err := tx.QueryRow(`SELECT deleted_at FROM observations WHERE sync_id = ? ORDER BY id DESC LIMIT 1`, syncID).Scan(&deletedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if !deletedAt.Valid {
+		return false, nil
+	}
+	generation = normalizeComparableTimestamp(generation)
+	deletion := normalizeComparableTimestamp(deletedAt.String)
+	return generation == "" || deletion == "" || generation <= deletion, nil
 }
 
 func (s *Store) cloudUpsertBlockedByTombstoneTx(tx *sql.Tx, targetKey, entity, entityKey string, seq int64) (bool, error) {
@@ -10101,8 +11537,8 @@ func (s *Store) enqueueRescuedProjectMutationsTx(tx *sql.Tx, target string, sess
 	}
 	for _, id := range p.ObservationIDs {
 		var payload syncObservationPayload
-		err := tx.QueryRow(`SELECT sync_id, session_id, type, title, content, tool_name, project, scope, topic_key, revision_count, duplicate_count, last_seen_at, created_at, updated_at, deleted_at FROM observations WHERE id = ? AND project = ?`, id, target).
-			Scan(&payload.SyncID, &payload.SessionID, &payload.Type, &payload.Title, &payload.Content, &payload.ToolName, &payload.Project, &payload.Scope, &payload.TopicKey, &payload.RevisionCount, &payload.DuplicateCount, &payload.LastSeenAt, &payload.CreatedAt, &payload.UpdatedAt, &payload.DeletedAt)
+		err := tx.QueryRow(`SELECT sync_id, session_id, type, title, content, tool_name, project, scope, org, topic_key, revision_count, duplicate_count, last_seen_at, created_at, updated_at, deleted_at FROM observations WHERE id = ? AND project = ?`, id, target).
+			Scan(&payload.SyncID, &payload.SessionID, &payload.Type, &payload.Title, &payload.Content, &payload.ToolName, &payload.Project, &payload.Scope, &payload.Org, &payload.TopicKey, &payload.RevisionCount, &payload.DuplicateCount, &payload.LastSeenAt, &payload.CreatedAt, &payload.UpdatedAt, &payload.DeletedAt)
 		if errors.Is(err, sql.ErrNoRows) {
 			continue
 		}
@@ -10207,11 +11643,12 @@ func (s *Store) projectNeedsBackfill(project string) (bool, error) {
 			q: `SELECT COUNT(*) FROM sessions
 			    WHERE project = ?
 			      AND ` + sqlSessionIDNotBlank("id") + `
+			      AND (trim(sessions.directory, ?) != '' OR sessions.ownership_mode = 'project_owned')
 			      AND NOT EXISTS (
 			        SELECT 1 FROM sync_mutations sm
 			        WHERE sm.target_key = ? AND sm.entity = ? AND sm.entity_key = sessions.id AND sm.source = ? AND sm.disposition IN ('pending', 'quarantined')
 			      )`,
-			args: []any{project, sqlWhitespaceTrimSet, DefaultSyncTargetKey, SyncEntitySession, SyncSourceLocal},
+			args: []any{project, sqlWhitespaceTrimSet, sqlWhitespaceTrimSet, DefaultSyncTargetKey, SyncEntitySession, SyncSourceLocal},
 		},
 		{
 			q: `SELECT COUNT(*) FROM observations o
@@ -10309,6 +11746,7 @@ func (s *Store) enrolledProjectsNeedingBackfill() ([]string, error) {
 			SELECT x.project
 			FROM sessions x
 			WHERE trim(x.id, ?) != ''
+			  AND (trim(x.directory, ?) != '' OR x.ownership_mode = 'project_owned')
 			  AND NOT EXISTS (SELECT 1 FROM sync_mutations sm WHERE sm.target_key = ? AND sm.entity = ? AND sm.entity_key = x.id AND sm.source = ? AND sm.disposition IN ('pending', 'quarantined'))
 			UNION
 			SELECT coalesce(nullif(x.project, ''), ifnull(xs.project, ''))
@@ -10344,7 +11782,7 @@ func (s *Store) enrolledProjectsNeedingBackfill() ([]string, error) {
 			  AND NOT EXISTS (SELECT 1 FROM sync_mutations sm WHERE sm.target_key = ? AND sm.entity = ? AND sm.entity_key = r.sync_id AND sm.source = ? AND sm.disposition IN ('pending', 'quarantined'))
 		) candidates ON candidates.project = ep.project
 		ORDER BY ep.project ASC`,
-		sqlWhitespaceTrimSet, DefaultSyncTargetKey, SyncEntitySession, SyncSourceLocal,
+		sqlWhitespaceTrimSet, sqlWhitespaceTrimSet, DefaultSyncTargetKey, SyncEntitySession, SyncSourceLocal,
 		DefaultSyncTargetKey, SyncEntityObservation, SyncSourceLocal,
 		DefaultSyncTargetKey, SyncEntityObservation, SyncOpDelete, SyncSourceLocal,
 		DefaultSyncTargetKey, SyncEntityPrompt, SyncSourceLocal,
@@ -10405,7 +11843,7 @@ func (s *Store) EnsureEnrolledProjectSyncMutations(ctx context.Context) error {
 	if s.repairOperation != nil {
 		err = s.repairOperation()
 	} else {
-		err = s.repairEnrolledProjectSyncMutations()
+		err = s.repairEnrolledProjectSyncMutations(ctx)
 	}
 
 	s.repairMu.Lock()
@@ -10419,24 +11857,19 @@ func (s *Store) EnsureEnrolledProjectSyncMutations(ctx context.Context) error {
 	return err
 }
 
-func (s *Store) repairEnrolledProjectSyncMutations() error {
-	// Discover projects outside transactions; each selected project is still
-	// repaired atomically by the existing per-project backfill transaction.
-	projects, err := s.enrolledProjectsNeedingBackfill()
-	if err != nil {
-		return err
+func (s *Store) repairEnrolledProjectSyncMutations(contexts ...context.Context) error {
+	ctx := context.Background()
+	if len(contexts) > 0 {
+		ctx = contexts[0]
 	}
-	for _, project := range projects {
-		if err := s.withTx(func(tx *sql.Tx) error {
-			return s.backfillProjectSyncMutationsTx(tx, project)
-		}); err != nil {
-			return err
-		}
-	}
-	return nil
+	return s.repairEnrolledProjectSyncMutationsContext(ctx)
 }
 
 func (s *Store) backfillSessionSyncMutationsTx(tx *sql.Tx, project string, source ...string) error {
+	return s.backfillSessionSyncMutationsBatchTx(tx, project, nil, source...)
+}
+
+func (s *Store) backfillSessionSyncMutationsBatchTx(tx *sql.Tx, project string, batch *repairBatch, source ...string) error {
 	mutationSource := backfillMutationSource(source)
 	// Blank source identities are skipped, not enqueued: enqueueSyncMutationTx
 	// rejects them and a single corrupt row would otherwise roll back the whole
@@ -10447,6 +11880,7 @@ func (s *Store) backfillSessionSyncMutationsTx(tx *sql.Tx, project string, sourc
 		FROM sessions
 		WHERE project = ?
 		  AND `+sqlSessionIDNotBlank("id")+`
+		  AND (trim(sessions.directory, ?) != '' OR sessions.ownership_mode = 'project_owned')
 		  AND NOT EXISTS (
 			SELECT 1
 			FROM sync_mutations sm
@@ -10456,8 +11890,8 @@ func (s *Store) backfillSessionSyncMutationsTx(tx *sql.Tx, project string, sourc
 			  AND sm.source = ?
 			  AND sm.disposition IN ('pending', 'quarantined')
 		  )
-		ORDER BY started_at ASC, id ASC`,
-		project, sqlWhitespaceTrimSet, DefaultSyncTargetKey, SyncEntitySession, mutationSource,
+		`+batch.page("sessions", "id", " ORDER BY started_at ASC, id ASC"),
+		append([]any{project, sqlWhitespaceTrimSet, sqlWhitespaceTrimSet, DefaultSyncTargetKey, SyncEntitySession, mutationSource}, batch.args("sessions")...)...,
 	)
 	if err != nil {
 		return err
@@ -10487,11 +11921,16 @@ func (s *Store) backfillSessionSyncMutationsTx(tx *sql.Tx, project string, sourc
 		if err := s.enqueueSyncMutationWithSourceTx(tx, SyncEntitySession, payload.ID, SyncOpUpsert, payload, mutationSource); err != nil {
 			return err
 		}
+		batch.record("sessions", payload.ID)
 	}
 	return nil
 }
 
 func (s *Store) backfillObservationSyncMutationsTx(tx *sql.Tx, project string, source ...string) error {
+	return s.backfillObservationSyncMutationsBatchTx(tx, project, nil, source...)
+}
+
+func (s *Store) backfillObservationSyncMutationsBatchTx(tx *sql.Tx, project string, batch *repairBatch, source ...string) error {
 	mutationSource := backfillMutationSource(source)
 	// ── Live observations ─────────────────────────────────────────────────────
 	rows, err := s.queryItHook(tx, `
@@ -10513,8 +11952,8 @@ func (s *Store) backfillObservationSyncMutationsTx(tx *sql.Tx, project string, s
 			  AND sm.source = ?
 			  AND sm.disposition IN ('pending', 'quarantined')
 		  )
-		ORDER BY o.id ASC`,
-		project, project, DefaultSyncTargetKey, SyncEntityObservation, mutationSource,
+		`+batch.page("observations", "o.sync_id", " ORDER BY o.id ASC"),
+		append([]any{project, project, DefaultSyncTargetKey, SyncEntityObservation, mutationSource}, batch.args("observations")...)...,
 	)
 	if err != nil {
 		return err
@@ -10556,6 +11995,7 @@ func (s *Store) backfillObservationSyncMutationsTx(tx *sql.Tx, project string, s
 		if err := s.enqueueSyncMutationWithSourceTx(tx, SyncEntityObservation, payload.SyncID, SyncOpUpsert, payload, mutationSource); err != nil {
 			return err
 		}
+		batch.record("observations", payload.SyncID)
 	}
 
 	// ── Deleted observations ──────────────────────────────────────────────────
@@ -10578,8 +12018,8 @@ func (s *Store) backfillObservationSyncMutationsTx(tx *sql.Tx, project string, s
 			  AND sm.source = ?
 			  AND sm.disposition IN ('pending', 'quarantined')
 		  )
-		ORDER BY o.id ASC`,
-		project, project, DefaultSyncTargetKey, SyncEntityObservation, SyncOpDelete, mutationSource,
+		`+batch.page("deleted-observations", "o.sync_id", " ORDER BY o.id ASC"),
+		append([]any{project, project, DefaultSyncTargetKey, SyncEntityObservation, SyncOpDelete, mutationSource}, batch.args("deleted-observations")...)...,
 	)
 	if err != nil {
 		return err
@@ -10608,18 +12048,23 @@ func (s *Store) backfillObservationSyncMutationsTx(tx *sql.Tx, project string, s
 		if err := s.enqueueSyncMutationWithSourceTx(tx, SyncEntityObservation, payload.SyncID, SyncOpDelete, payload, mutationSource); err != nil {
 			return err
 		}
+		batch.record("deleted-observations", payload.SyncID)
 	}
 	return nil
 }
 
 func (s *Store) backfillSyncDeleteTombstonesTx(tx *sql.Tx, project string, source ...string) error {
+	return s.backfillSyncDeleteTombstonesBatchTx(tx, project, nil, source...)
+}
+
+func (s *Store) backfillSyncDeleteTombstonesBatchTx(tx *sql.Tx, project string, batch *repairBatch, source ...string) error {
 	mutationSource := backfillMutationSource(source)
 	rows, err := s.queryItHook(tx, `
 		SELECT entity, entity_key, ifnull(session_id, ''), project, deleted_at, hard_delete
 		FROM sync_delete_tombstones tombstone
 		WHERE project = ? AND `+syncDeleteTombstoneNeedsBackfill("tombstone")+`
-		ORDER BY CASE entity WHEN 'observation' THEN 0 WHEN 'session' THEN 1 ELSE 2 END, deleted_at ASC, entity_key ASC`,
-		project, DefaultSyncTargetKey, SyncOpDelete, mutationSource,
+		`+batch.page("tombstones", "entity || ':' || entity_key", " ORDER BY CASE entity WHEN 'observation' THEN 0 WHEN 'session' THEN 1 ELSE 2 END, deleted_at ASC, entity_key ASC"),
+		append([]any{project, DefaultSyncTargetKey, SyncOpDelete, mutationSource}, batch.args("tombstones")...)...,
 	)
 	if err != nil {
 		return err
@@ -10643,6 +12088,7 @@ func (s *Store) backfillSyncDeleteTombstonesTx(tx *sql.Tx, project string, sourc
 		return err
 	}
 	for _, item := range pending {
+		batch.record("tombstones", item.entity+":"+item.entityKey)
 		switch item.entity {
 		case SyncEntityObservation:
 			payload := syncObservationPayload{
@@ -10675,6 +12121,10 @@ func (s *Store) backfillSyncDeleteTombstonesTx(tx *sql.Tx, project string, sourc
 }
 
 func (s *Store) backfillPromptSyncMutationsTx(tx *sql.Tx, project string, source ...string) error {
+	return s.backfillPromptSyncMutationsBatchTx(tx, project, nil, source...)
+}
+
+func (s *Store) backfillPromptSyncMutationsBatchTx(tx *sql.Tx, project string, batch *repairBatch, source ...string) error {
 	mutationSource := backfillMutationSource(source)
 	// ── Live prompts ──────────────────────────────────────────────────────────
 	rows, err := s.queryItHook(tx, `
@@ -10694,8 +12144,8 @@ func (s *Store) backfillPromptSyncMutationsTx(tx *sql.Tx, project string, source
 			  AND sm.source = ?
 			  AND sm.disposition IN ('pending', 'quarantined')
 		  )
-		ORDER BY p.id ASC`,
-		project, project, DefaultSyncTargetKey, SyncEntityPrompt, mutationSource,
+		`+batch.page("prompts", "p.sync_id", " ORDER BY p.id ASC"),
+		append([]any{project, project, DefaultSyncTargetKey, SyncEntityPrompt, mutationSource}, batch.args("prompts")...)...,
 	)
 	if err != nil {
 		return err
@@ -10722,6 +12172,7 @@ func (s *Store) backfillPromptSyncMutationsTx(tx *sql.Tx, project string, source
 		if err := s.enqueueSyncMutationWithSourceTx(tx, SyncEntityPrompt, payload.SyncID, SyncOpUpsert, payload, mutationSource); err != nil {
 			return err
 		}
+		batch.record("prompts", payload.SyncID)
 	}
 
 	// ── Tombstoned prompts ────────────────────────────────────────────────────
@@ -10743,8 +12194,8 @@ func (s *Store) backfillPromptSyncMutationsTx(tx *sql.Tx, project string, source
 			  AND sm.op = ?
 			  AND sm.disposition IN ('pending', 'quarantined')
 		  )
-		ORDER BY deleted_at ASC`,
-		project, project, DefaultSyncTargetKey, SyncEntityPrompt, mutationSource, SyncOpDelete,
+		`+batch.page("prompt-tombstones", "prompt_tombstones.sync_id", " ORDER BY deleted_at ASC"),
+		append([]any{project, project, DefaultSyncTargetKey, SyncEntityPrompt, mutationSource, SyncOpDelete}, batch.args("prompt-tombstones")...)...,
 	)
 	if err != nil {
 		return err
@@ -10773,6 +12224,7 @@ func (s *Store) backfillPromptSyncMutationsTx(tx *sql.Tx, project string, source
 		if err := s.enqueueSyncMutationWithSourceTx(tx, SyncEntityPrompt, payload.SyncID, SyncOpDelete, payload, mutationSource); err != nil {
 			return err
 		}
+		batch.record("prompt-tombstones", payload.SyncID)
 	}
 	return nil
 }
@@ -10794,6 +12246,10 @@ func (s *Store) backfillPromptSyncMutationsTx(tx *sql.Tx, project string, source
 // intentionally omits that filter to avoid skipping cross-project edges where
 // only the source belongs to this project.
 func (s *Store) backfillRelationSyncMutationsTx(tx *sql.Tx, project string, source ...string) error {
+	return s.backfillRelationSyncMutationsBatchTx(tx, project, nil, source...)
+}
+
+func (s *Store) backfillRelationSyncMutationsBatchTx(tx *sql.Tx, project string, batch *repairBatch, source ...string) error {
 	mutationSource := backfillMutationSource(source)
 	// Only backfill fully-judged relations: exclude orphaned/pending and any row
 	// that is missing marked_by_actor or marked_by_kind.  Cloud validation
@@ -10822,10 +12278,8 @@ func (s *Store) backfillRelationSyncMutationsTx(tx *sql.Tx, project string, sour
 		      AND sm.source = ?
 		      AND sm.disposition IN ('pending', 'quarantined')
 		  )
-		ORDER BY r.created_at ASC, r.sync_id ASC`,
-		JudgmentStatusOrphaned, JudgmentStatusPending,
-		project,
-		DefaultSyncTargetKey, SyncEntityRelation, mutationSource,
+		`+batch.page("relations", "r.sync_id", " ORDER BY r.created_at ASC, r.sync_id ASC"),
+		append([]any{JudgmentStatusOrphaned, JudgmentStatusPending, project, DefaultSyncTargetKey, SyncEntityRelation, mutationSource}, batch.args("relations")...)...,
 	)
 	if err != nil {
 		return err
@@ -10856,6 +12310,7 @@ func (s *Store) backfillRelationSyncMutationsTx(tx *sql.Tx, project string, sour
 		if err := s.enqueueSyncMutationWithSourceTx(tx, SyncEntityRelation, p.SyncID, SyncOpUpsert, p, mutationSource); err != nil {
 			return err
 		}
+		batch.record("relations", p.SyncID)
 	}
 	return nil
 }
@@ -10868,12 +12323,22 @@ func (s *Store) enqueueSyncMutationWithSourceTx(tx *sql.Tx, entity, entityKey, o
 	if entity == SyncEntitySession && strings.TrimSpace(entityKey) == "" {
 		return ErrSessionIDRequired
 	}
+	// Deletion and backfill payloads are intentionally partial. Preserve the
+	// structured link from the row or tombstone at the journal boundary.
+	if observation, ok := payload.(syncObservationPayload); ok {
+		link, err := s.observationProvenanceTx(tx, entityKey, observation.SupersededBySyncID)
+		if err != nil {
+			return err
+		}
+		observation.SupersededBySyncID = link
+		payload = observation
+	}
 	source = strings.TrimSpace(source)
 	if source == "" {
 		source = SyncSourceLocal
 	}
 	if source == SyncSourceLocal && entity == SyncEntitySession && op == SyncOpUpsert {
-		if session, ok := payload.(syncSessionPayload); ok && strings.TrimSpace(session.Directory) == "" {
+		if session, ok := payload.(syncSessionPayload); ok && strings.TrimSpace(session.Directory) == "" && session.OwnershipMode != SessionOwnershipProjectOwned {
 			return nil
 		}
 	}
@@ -10924,10 +12389,15 @@ func (s *Store) enqueueSyncMutationWithSourceTx(tx *sql.Tx, entity, entityKey, o
 	); err != nil {
 		return err
 	}
+	// Stamp occurred_at explicitly with Now(): the column default
+	// datetime('now') carries only second precision, while delete tombstones
+	// record deleted_at with sub-second precision. Relying on the default let
+	// a mutation enqueued after a same-second project deletion compare
+	// occurred_at <= deleted_at and be wrongly superseded.
 	res, err := s.execHook(tx,
-		`INSERT INTO sync_mutations (target_key, entity, entity_key, op, payload, source, project)
-		 VALUES (?, ?, ?, ?, ?, ?, ?)`,
-		DefaultSyncTargetKey, entity, entityKey, op, string(encoded), source, project,
+		`INSERT INTO sync_mutations (target_key, entity, entity_key, op, payload, source, project, occurred_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+		DefaultSyncTargetKey, entity, entityKey, op, string(encoded), source, project, Now(),
 	)
 	if err != nil {
 		return err
@@ -11193,7 +12663,52 @@ func (s *Store) applyCloudPulledMutationTx(tx *sql.Tx, targetKey string, mutatio
 	return s.applyPulledMutationForDomainTx(tx, mutation, true, targetKey, pulledSessionDirectoryCloudMutation)
 }
 
+// supersededSessionDelete classifies only validated actual session upserts.
+// Invalid candidates still reach normal validation/quarantine at their own
+// mutation position. The delete records its tombstone, but its physical effects
+// are suppressed when a valid recreation exists, preserving local children.
+// Called after delete validation and, locally, after recording the actual
+// tombstone: admission uses exactly the execution timestamp, including Now().
+func (s *Store) supersededSessionDeleteTx(tx *sql.Tx, mutation SyncMutation, later []SyncMutation, admission pulledSessionDirectoryAdmission, cloud bool) (bool, error) {
+	for _, candidate := range later {
+		if candidate.Entity != SyncEntitySession || candidate.Op != SyncOpUpsert || candidate.EntityKey != mutation.EntityKey {
+			continue
+		}
+		var next syncSessionPayload
+		if err := decodeSyncPayload([]byte(candidate.Payload), &next); err != nil {
+			continue
+		}
+		if strings.TrimSpace(next.ID) == "" {
+			next.ID = candidate.EntityKey
+		}
+		if err := validateSessionMutationIdentity(next.ID, candidate.EntityKey); err != nil {
+			continue
+		}
+		if isSessionDeletePayload(next) {
+			continue
+		}
+		if err := validatePulledSessionDirectoryAdmission(admission, []byte(candidate.Payload)); err != nil {
+			continue
+		}
+		if !cloud {
+			blocked, err := s.localUpsertBlockedByTombstoneTx(tx, SyncEntitySession, next.ID, next.StartedAt)
+			if err != nil {
+				return false, err
+			}
+			if blocked {
+				continue
+			}
+		}
+		return true, nil
+	}
+	return false, nil
+}
+
 func (s *Store) applyPulledMutationForDomainTx(tx *sql.Tx, mutation SyncMutation, cloud bool, targetKey string, directoryAdmission pulledSessionDirectoryAdmission) error {
+	return s.applyPulledMutationWithSessionContextTx(tx, mutation, cloud, targetKey, directoryAdmission, nil)
+}
+
+func (s *Store) applyPulledMutationWithSessionContextTx(tx *sql.Tx, mutation SyncMutation, cloud bool, targetKey string, directoryAdmission pulledSessionDirectoryAdmission, later []SyncMutation) error {
 	switch mutation.Entity {
 	case SyncEntityRelation:
 		return s.applyRelationUpsertTx(tx, mutation)
@@ -11210,11 +12725,32 @@ func (s *Store) applyPulledMutationForDomainTx(tx *sql.Tx, mutation SyncMutation
 			return fmt.Errorf("%w: %v", ErrPulledSessionIdentityInvalid, err)
 		}
 		if mutation.Op == SyncOpDelete || isSessionDeletePayload(payload) {
-			if err := s.applySessionDeleteTx(tx, payload); err != nil {
+			// Local admission must see the tombstone this delete actually writes.
+			// Record once before lookahead; any later failure rolls it back too.
+			recorded := !cloud && len(later) > 0
+			if recorded {
+				deletedAt := strings.TrimSpace(derefString(payload.DeletedAt))
+				if deletedAt == "" {
+					deletedAt = Now()
+				}
+				if err := s.recordSyncDeleteTombstoneTx(tx, SyncEntitySession, payload.ID, "", payload.Project, deletedAt); err != nil {
+					return err
+				}
+			}
+			preserveSession, err := s.supersededSessionDeleteTx(tx, mutation, later, directoryAdmission, cloud)
+			if err != nil {
 				return err
+			}
+			if !preserveSession {
+				if err := s.applySessionDeleteTx(tx, payload); err != nil {
+					return err
+				}
 			}
 			if cloud {
 				return s.recordCloudDeleteTombstoneTx(tx, targetKey, SyncEntitySession, payload.ID, "", payload.Project, payload.DeletedAt, payload.HardDelete, mutation.Seq)
+			}
+			if recorded {
+				return nil
 			}
 			deletedAt := strings.TrimSpace(derefString(payload.DeletedAt))
 			if deletedAt == "" {
@@ -11251,6 +12787,11 @@ func (s *Store) applyPulledMutationForDomainTx(tx *sql.Tx, mutation SyncMutation
 			return fmt.Errorf("%w: mutation entity_key %q does not match payload sync_id %q", ErrPulledObservationIdentityInvalid, entityKey, payload.SyncID)
 		}
 		if mutation.Op == SyncOpDelete {
+			provenance, err := s.observationProvenanceTx(tx, payload.SyncID, payload.SupersededBySyncID)
+			if err != nil {
+				return err
+			}
+			payload.SupersededBySyncID = provenance
 			deletedAt := strings.TrimSpace(derefString(payload.DeletedAt))
 			if err := s.applyObservationDeleteTx(tx, payload); err != nil {
 				return err
@@ -11269,14 +12810,22 @@ func (s *Store) applyPulledMutationForDomainTx(tx *sql.Tx, mutation SyncMutation
 			}
 			if !cloud {
 				if !payload.HardDelete {
-					return nil
+					// Soft local deletes do not fence later cloud upserts. An
+					// inactive tombstone retains metadata without changing admission.
+					return s.preserveObservationDeleteProvenanceTx(tx, payload, false)
 				}
 				if deletedAt == "" {
 					deletedAt = Now()
 				}
-				return s.recordSyncDeleteTombstoneTx(tx, SyncEntityObservation, payload.SyncID, payload.SessionID, derefString(payload.Project), deletedAt)
+				if err := s.recordSyncDeleteTombstoneTx(tx, SyncEntityObservation, payload.SyncID, payload.SessionID, derefString(payload.Project), deletedAt); err != nil {
+					return err
+				}
+				return s.preserveObservationDeleteProvenanceTx(tx, payload, true)
 			}
-			return s.recordCloudDeleteTombstoneTx(tx, targetKey, SyncEntityObservation, payload.SyncID, payload.SessionID, derefString(payload.Project), payload.DeletedAt, payload.HardDelete, mutation.Seq)
+			if err := s.recordCloudDeleteTombstoneTx(tx, targetKey, SyncEntityObservation, payload.SyncID, payload.SessionID, derefString(payload.Project), payload.DeletedAt, payload.HardDelete, mutation.Seq); err != nil {
+				return err
+			}
+			return s.preserveObservationDeleteProvenanceTx(tx, payload, true)
 		}
 		if cloud {
 			blocked, err := s.cloudUpsertBlockedByTombstoneTx(tx, targetKey, SyncEntityObservation, payload.SyncID, mutation.Seq)
@@ -11289,6 +12838,10 @@ func (s *Store) applyPulledMutationForDomainTx(tx *sql.Tx, mutation SyncMutation
 				generation = payload.CreatedAt
 			}
 			blocked, err := s.localUpsertBlockedByTombstoneTx(tx, SyncEntityObservation, payload.SyncID, generation)
+			if err != nil || blocked {
+				return err
+			}
+			blocked, err = s.localObservationRestoreBlockedTx(tx, payload.SyncID, generation)
 			if err != nil || blocked {
 				return err
 			}
@@ -11977,21 +13530,30 @@ func (s *Store) getObservationBySyncIDTx(tx *sql.Tx, syncID string, includeDelet
 }
 
 func observationPayloadFromObservation(obs *Observation) syncObservationPayload {
+	// Missing dates carry no clear intent. MarkReviewed emits an explicit null
+	// only when it actually removes a previously stored review date.
+	var reviewAfter json.RawMessage
+	if obs.ReviewAfter != nil {
+		reviewAfter, _ = json.Marshal(obs.ReviewAfter)
+	}
 	return syncObservationPayload{
-		SyncID:         obs.SyncID,
-		SessionID:      obs.SessionID,
-		Type:           obs.Type,
-		Title:          obs.Title,
-		Content:        obs.Content,
-		ToolName:       obs.ToolName,
-		Project:        obs.Project,
-		Scope:          obs.Scope,
-		TopicKey:       obs.TopicKey,
-		RevisionCount:  obs.RevisionCount,
-		DuplicateCount: obs.DuplicateCount,
-		LastSeenAt:     obs.LastSeenAt,
-		CreatedAt:      obs.CreatedAt,
-		UpdatedAt:      obs.UpdatedAt,
+		SyncID:             obs.SyncID,
+		SessionID:          obs.SessionID,
+		Type:               obs.Type,
+		Title:              obs.Title,
+		Content:            obs.Content,
+		ToolName:           obs.ToolName,
+		Project:            obs.Project,
+		Scope:              obs.Scope,
+		Org:                obs.Org,
+		TopicKey:           obs.TopicKey,
+		RevisionCount:      obs.RevisionCount,
+		DuplicateCount:     obs.DuplicateCount,
+		LastSeenAt:         obs.LastSeenAt,
+		ReviewAfter:        reviewAfter,
+		SupersededBySyncID: obs.SupersededBySyncID,
+		CreatedAt:          obs.CreatedAt,
+		UpdatedAt:          obs.UpdatedAt,
 	}
 }
 
@@ -12134,11 +13696,33 @@ func (s *Store) applyObservationUpsertTx(tx *sql.Tx, payload syncObservationPayl
 		updatedAt = createdAt
 	}
 
+	var reviewAfter *string
+	if len(payload.ReviewAfter) > 0 {
+		if err := json.Unmarshal(payload.ReviewAfter, &reviewAfter); err != nil {
+			return fmt.Errorf("decode review_after: %w", err)
+		}
+		if reviewAfter != nil {
+			if _, err := parseObservationTime(*reviewAfter); err != nil {
+				return fmt.Errorf("invalid review_after: %w", err)
+			}
+		}
+	}
+
 	existing, err := s.getObservationBySyncIDTx(tx, payload.SyncID, true)
 	if err == sql.ErrNoRows {
+		if len(payload.ReviewAfter) == 0 {
+			if months, ok := legacySyncReviewAfterMonths[payload.Type]; ok {
+				created, parseErr := parseObservationTime(createdAt)
+				if parseErr != nil {
+					return fmt.Errorf("derive review_after from created_at: %w", parseErr)
+				}
+				date := created.AddDate(0, months, 0).Format("2006-01-02 15:04:05")
+				reviewAfter = &date
+			}
+		}
 		_, err = s.execHook(tx,
-			`INSERT INTO observations (sync_id, session_id, type, title, content, tool_name, project, scope, topic_key, normalized_hash, revision_count, duplicate_count, last_seen_at, created_at, updated_at, deleted_at)
-			 VALUES (?, ?, ?, ?, ?, ?, CAST(? AS TEXT), ?, ?, ?, ?, ?, ?, ?, ?, NULL)`,
+			`INSERT INTO observations (sync_id, session_id, type, title, content, tool_name, project, scope, org, topic_key, normalized_hash, revision_count, duplicate_count, last_seen_at, review_after, created_at, updated_at, deleted_at)
+			 VALUES (?, ?, ?, ?, ?, ?, CAST(? AS TEXT), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`,
 			payload.SyncID,
 			payload.SessionID,
 			payload.Type,
@@ -12147,15 +13731,20 @@ func (s *Store) applyObservationUpsertTx(tx *sql.Tx, payload syncObservationPayl
 			payload.ToolName,
 			payload.Project,
 			normalizeScope(payload.Scope),
+			payload.Org,
 			payload.TopicKey,
 			hashNormalized(payload.Content),
 			revisionCount,
 			duplicateCount,
 			payload.LastSeenAt,
+			reviewAfter,
 			createdAt,
 			updatedAt,
 		)
 		if err != nil {
+			return err
+		}
+		if err := s.preserveObservationProvenanceTx(tx, payload.SyncID, payload.SupersededBySyncID); err != nil {
 			return err
 		}
 		return s.clearSyncDeleteTombstoneForUpsertTx(tx, SyncEntityObservation, payload.SyncID)
@@ -12173,16 +13762,26 @@ func (s *Store) applyObservationUpsertTx(tx *sql.Tx, payload syncObservationPayl
 	if payload.LastSeenAt == nil {
 		payload.LastSeenAt = existing.LastSeenAt
 	}
+	if len(payload.ReviewAfter) == 0 {
+		reviewAfter = existing.ReviewAfter
+	}
 	if strings.TrimSpace(payload.CreatedAt) == "" {
 		createdAt = existing.CreatedAt
 	}
 	if strings.TrimSpace(payload.UpdatedAt) == "" {
 		updatedAt = existing.UpdatedAt
 	}
+	// A payload from before org existed (#776) omits the field entirely,
+	// decoding to nil — preserve the existing org rather than clobbering it
+	// with NULL. A payload that carries org (including an explicit empty
+	// string) always wins, same as every other field here.
+	if payload.Org == nil {
+		payload.Org = existing.Org
+	}
 
 	_, err = s.execHook(tx,
 		`UPDATE observations
-		 SET session_id = ?, type = ?, title = ?, content = ?, tool_name = ?, project = CAST(? AS TEXT), scope = ?, topic_key = ?, normalized_hash = ?, revision_count = ?, duplicate_count = ?, last_seen_at = ?, created_at = ?, updated_at = ?, deleted_at = NULL
+		 SET session_id = ?, type = ?, title = ?, content = ?, tool_name = ?, project = CAST(? AS TEXT), scope = ?, org = ?, topic_key = ?, normalized_hash = ?, revision_count = ?, duplicate_count = ?, last_seen_at = ?, review_after = ?, created_at = ?, updated_at = ?, deleted_at = NULL
 		 WHERE id = ?`,
 		payload.SessionID,
 		payload.Type,
@@ -12191,16 +13790,21 @@ func (s *Store) applyObservationUpsertTx(tx *sql.Tx, payload syncObservationPayl
 		payload.ToolName,
 		payload.Project,
 		normalizeScope(payload.Scope),
+		payload.Org,
 		payload.TopicKey,
 		hashNormalized(payload.Content),
 		revisionCount,
 		duplicateCount,
 		payload.LastSeenAt,
+		reviewAfter,
 		createdAt,
 		updatedAt,
 		existing.ID,
 	)
 	if err != nil {
+		return err
+	}
+	if err := s.preserveObservationProvenanceTx(tx, payload.SyncID, payload.SupersededBySyncID); err != nil {
 		return err
 	}
 	return s.clearSyncDeleteTombstoneForUpsertTx(tx, SyncEntityObservation, payload.SyncID)
@@ -12231,8 +13835,8 @@ func (s *Store) applyObservationDeleteTx(tx *sql.Tx, payload syncObservationPayl
 		updatedAt = *deletedAt
 	}
 	_, err = s.execHook(tx,
-		`UPDATE observations SET deleted_at = ?, updated_at = ? WHERE id = ?`,
-		deletedAt, updatedAt, existing.ID,
+		`UPDATE observations SET deleted_at = ?, updated_at = ?, superseded_by_sync_id = COALESCE(NULLIF(?, ''), superseded_by_sync_id) WHERE id = ?`,
+		deletedAt, updatedAt, payload.SupersededBySyncID, existing.ID,
 	)
 	return err
 }
@@ -12404,15 +14008,15 @@ type observationScanner interface {
 func scanObservationRow(scanner observationScanner, o *Observation) error {
 	return scanner.Scan(
 		&o.ID, &o.SyncID, &o.SessionID, &o.Type, &o.Title, &o.Content,
-		&o.ToolName, &o.Project, &o.Scope, &o.TopicKey, &o.RevisionCount, &o.DuplicateCount, &o.LastSeenAt, &o.ReviewAfter,
-		&o.Pinned, &o.CreatedAt, &o.UpdatedAt, &o.DeletedAt,
+		&o.ToolName, &o.Project, &o.Scope, &o.Org, &o.TopicKey, &o.RevisionCount, &o.DuplicateCount, &o.LastSeenAt, &o.ReviewAfter,
+		&o.Pinned, &o.CreatedAt, &o.UpdatedAt, &o.DeletedAt, &o.SupersededBySyncID,
 	)
 }
 
 func scanSearchPreviewRow(scanner observationScanner, r *SearchPreviewResult, withRank bool) error {
 	dest := []any{
 		&r.ID, &r.SyncID, &r.Type, &r.Title, &r.Preview, &r.Truncated,
-		&r.Project, &r.TopicKey, &r.Scope, &r.ReviewAfter, &r.Pinned, &r.CreatedAt,
+		&r.Project, &r.TopicKey, &r.Scope, &r.Org, &r.ReviewAfter, &r.Pinned, &r.CreatedAt,
 	}
 	if withRank {
 		dest = append(dest, &r.Rank)
@@ -12438,12 +14042,23 @@ func (s *Store) queryObservations(query string, args ...any) ([]Observation, err
 	return results, rows.Err()
 }
 
-func (s *Store) addColumnIfNotExists(tableName, columnName, definition string) error {
+type migrationColumn struct {
+	name       string
+	definition string
+}
+
+// addColumnsIfNotExists reads schema once per ordered migration batch. The set
+// is invocation-local: later batches re-read schema after intervening rebuilds.
+func (s *Store) addColumnsIfNotExists(tableName string, columns ...migrationColumn) error {
+	if len(columns) == 0 {
+		return nil
+	}
 	rows, err := s.queryItHook(s.db, fmt.Sprintf("PRAGMA table_info(%s)", tableName))
 	if err != nil {
 		return err
 	}
 
+	existing := make(map[string]bool)
 	for rows.Next() {
 		var cid int
 		var name, typ string
@@ -12453,10 +14068,7 @@ func (s *Store) addColumnIfNotExists(tableName, columnName, definition string) e
 		if err := rows.Scan(&cid, &name, &typ, &notNull, &defaultValue, &pk); err != nil {
 			return closeRowsWithError(rows, err)
 		}
-		if name == columnName {
-			rows.Close()
-			return nil
-		}
+		existing[name] = true
 	}
 	if err := rows.Err(); err != nil {
 		rows.Close()
@@ -12466,8 +14078,16 @@ func (s *Store) addColumnIfNotExists(tableName, columnName, definition string) e
 		return err
 	}
 
-	_, err = s.db.Exec(fmt.Sprintf("ALTER TABLE %s ADD COLUMN %s %s", tableName, columnName, definition))
-	return err
+	for _, column := range columns {
+		if existing[column.name] {
+			continue
+		}
+		if _, err := s.db.Exec(fmt.Sprintf("ALTER TABLE %s ADD COLUMN %s %s", tableName, column.name, column.definition)); err != nil {
+			return err
+		}
+		existing[column.name] = true
+	}
+	return nil
 }
 
 func (s *Store) migrateSyncChunksTable() error {
@@ -12620,6 +14240,12 @@ func (s *Store) migrateLegacyObservationsTable() error {
 			created_at TEXT    NOT NULL DEFAULT (datetime('now')),
 			updated_at TEXT    NOT NULL DEFAULT (datetime('now')),
 			deleted_at TEXT,
+			-- org (#776) is declared so the rebuilt table carries the column, but
+			-- it is NOT copied from the source: this rebuild only fires for
+			-- pre-org "id INT" schemas whose rows all predate org (always NULL),
+			-- and the source may not have the column at all when this runs in
+			-- isolation. It stays NULL for every migrated row, as it must.
+			org TEXT,
 			FOREIGN KEY (session_id) REFERENCES sessions(id)
 		);
 	`); err != nil {
@@ -12953,6 +14579,20 @@ func stripPrivateTags(s string) string {
 	return result
 }
 
+func validateFTSQueryLength(query string) error {
+	if len(query) > maxFTSQueryBytes {
+		return fmt.Errorf("%w: got %d bytes; maximum is %d bytes; shorten the query and retry", ErrFTSQueryTooLarge, len(query), maxFTSQueryBytes)
+	}
+	return nil
+}
+
+func validateShortTermFTSQuery(query string) error {
+	if terms := len(searchTerms(query)); terms > maxFTSShortTermQueryTerms {
+		return fmt.Errorf("%w: got %d terms; maximum is %d terms for short-term search; shorten the query and retry", ErrFTSQueryTooLarge, terms, maxFTSShortTermQueryTerms)
+	}
+	return nil
+}
+
 // sanitizeFTS wraps each word in quotes so FTS5 doesn't choke on special chars.
 // "fix auth bug" → `"fix" "auth" "bug"`
 func sanitizeFTS(query string) string {
@@ -12974,10 +14614,12 @@ func sanitizeFTS(query string) string {
 
 // PassiveCaptureParams holds the input for passive memory capture.
 type PassiveCaptureParams struct {
-	SessionID string `json:"session_id"`
-	Content   string `json:"content"`
-	Project   string `json:"project,omitempty"`
-	Source    string `json:"source,omitempty"` // e.g. "subagent-stop", "session-end"
+	ProjectProvenance *ProjectProvenance `json:"project_provenance,omitempty"`
+	SessionID         string             `json:"session_id"`
+	Content           string             `json:"content"`
+	Project           string             `json:"project,omitempty"`
+	Source            string             `json:"source,omitempty"` // e.g. "subagent-stop", "session-end"
+	Timings           *WriteTimings      `json:"-"`
 }
 
 // PassiveCaptureResult holds the output of passive memory capture.
@@ -13057,9 +14699,26 @@ func cleanMarkdown(text string) string {
 	return strings.TrimSpace(strings.Join(strings.Fields(text), " "))
 }
 
+// passiveCaptureOrg returns the org label the captured project carries in
+// .engram/config.json. Passive capture has no explicit org argument, so it
+// resolves the label through the session's registered directory, the same
+// source a normal save inherits from its working directory (#2511). An
+// unresolvable session or directory leaves the org unset, keeping the previous
+// no-org behavior for projects without a label.
+func (s *Store) passiveCaptureOrg(sessionID string) string {
+	session, err := s.GetSession(sessionID)
+	if err != nil || session == nil || strings.TrimSpace(session.Directory) == "" {
+		return ""
+	}
+	return strings.TrimSpace(s.InspectProject(session.Directory).Org)
+}
+
 // PassiveCapture extracts learnings from text and saves them as observations.
 // It deduplicates against existing observations using content hash matching.
 func (s *Store) PassiveCapture(p PassiveCaptureParams) (*PassiveCaptureResult, error) {
+	if err := p.ProjectProvenance.Validate(); err != nil {
+		return nil, err
+	}
 	// Normalize project name before storing
 	p.Project, _ = NormalizeProject(p.Project)
 
@@ -13071,6 +14730,8 @@ func (s *Store) PassiveCapture(p PassiveCaptureParams) (*PassiveCaptureResult, e
 	if len(learnings) == 0 {
 		return result, nil
 	}
+
+	org := s.passiveCaptureOrg(p.SessionID)
 
 	for _, learning := range learnings {
 		// Check if this learning already exists (by content hash) within this project
@@ -13091,20 +14752,23 @@ func (s *Store) PassiveCapture(p PassiveCaptureParams) (*PassiveCaptureResult, e
 			continue
 		}
 
-		// Truncate for title: first 60 chars
+		// Keep the 60-byte title prefix on a complete UTF-8 boundary.
 		title := learning
 		if len(title) > 60 {
-			title = title[:60] + "..."
+			title = truncateUTF8Prefix(title, 60) + "..."
 		}
 
 		_, err = s.AddObservation(AddObservationParams{
-			SessionID: p.SessionID,
-			Type:      "passive",
-			Title:     title,
-			Content:   learning,
-			Project:   p.Project,
-			Scope:     "project",
-			ToolName:  p.Source,
+			ProjectProvenance: p.ProjectProvenance,
+			SessionID:         p.SessionID,
+			Type:              "passive",
+			Title:             title,
+			Content:           learning,
+			Project:           p.Project,
+			Scope:             "project",
+			Org:               org,
+			ToolName:          p.Source,
+			Timings:           p.Timings,
 		})
 		if err != nil {
 			return result, fmt.Errorf("passive capture save: %w", err)
@@ -13628,8 +15292,8 @@ func scanDeferredRow(row scannable) (DeferredRow, error) {
 
 // ListObservationSyncPayloads returns the decoded payloads of all sync_mutations
 // rows whose entity = 'observation'. Used by integration tests to assert that
-// new observation columns (review_after, expires_at, embedding*) are NOT present
-// in the sync wire format in Phase 1 (REQ-009).
+// local-only observation columns (expires_at, embedding*) remain absent from
+// the sync wire format; review_after is replicated.
 func (s *Store) ListObservationSyncPayloads() ([]any, error) {
 	rows, err := s.db.Query(`
 		SELECT payload

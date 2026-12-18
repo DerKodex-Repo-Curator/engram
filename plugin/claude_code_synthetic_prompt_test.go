@@ -17,6 +17,9 @@ import (
 func TestClaudeCodeSyntheticPromptCapture(t *testing.T) {
 	for _, route := range []string{"jq", "no-jq", "powershell"} {
 		t.Run(route, func(t *testing.T) {
+			if route != "powershell" {
+				requireHookBinaries(t)
+			}
 			for _, test := range []struct {
 				name, prompt string
 				want         int
@@ -126,7 +129,6 @@ func TestClaudeCodeSyntheticPromptCapture(t *testing.T) {
 					if route == "powershell" {
 						stdout = runClaudeCodeWindowsPromptHook(t, claudeCodePowerShell(t), filepath.Join(repoRoot(t), "plugin", "claude-code", "scripts", "user-prompt-submit.ps1"), port, newSessionID(t), cwd, test.prompt, true)
 					} else {
-						requireHookBinaries(t)
 						env := map[string]string{"ENGRAM_PORT": port, "TMPDIR": t.TempDir()}
 						if route == "no-jq" {
 							bashEnv := filepath.Join(t.TempDir(), "without-jq.sh")
@@ -185,11 +187,29 @@ done`), 0600); err != nil {
 		t.Fatal(err)
 	}
 	stateDir := t.TempDir()
-	for turn := 0; turn < 2; turn++ {
+	newHook := func() *exec.Cmd {
 		run := exec.Command("bash", bashScriptPath(t, filepath.Join(repoRoot(t), "plugin", "claude-code", "scripts", "user-prompt-submit.sh")))
 		run.Env = append(os.Environ(), "MSYSTEM=MINGW64", "ENGRAM_CLAUDE_WINDOWS_BASH_SAFE_MODE=auto", "ENGRAM_PORT="+port, "TMPDIR="+filepath.ToSlash(stateDir), "BASH_ENV="+bashScriptPath(t, bashEnv))
 		run.Stdin = strings.NewReader(string(input))
-		output, err := run.CombinedOutput()
+		return run
+	}
+	reader, writer, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = writer.Close() }()
+	if err := reader.Close(); err != nil {
+		t.Fatal(err)
+	}
+	brokenOutput := newHook()
+	brokenOutput.Stdout = writer
+	if err := brokenOutput.Run(); err != nil {
+		if _, exited := err.(*exec.ExitError); !exited {
+			t.Fatal(err)
+		}
+	}
+	for turn := 0; turn < 2; turn++ {
+		output, err := newHook().CombinedOutput()
 		if err != nil {
 			t.Fatalf("safe hook failed: %v: %s", err, output)
 		}

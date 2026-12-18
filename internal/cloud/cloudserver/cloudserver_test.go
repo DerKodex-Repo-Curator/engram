@@ -1414,35 +1414,15 @@ func TestValidateChunkSessionReferencesAcceptsDeleteMutationWithoutSession(t *te
 	}
 }
 
-func TestStartBindsConfiguredHost(t *testing.T) {
-	tests := []struct {
-		name     string
-		host     string
-		expected string
-	}{
-		{name: "loopback default", host: "", expected: "127.0.0.1:18080"},
-		{name: "container friendly", host: "0.0.0.0", expected: "0.0.0.0:18080"},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			srv := New(&fakeStore{}, fakeAuth{}, 18080)
-			srv.host = tt.host
-
-			var gotAddr string
-			srv.listenAndServe = func(addr string, _ http.Handler) error {
-				gotAddr = addr
-				return fmt.Errorf("stop")
-			}
-
-			err := srv.Start()
-			if err == nil || err.Error() != "stop" {
-				t.Fatalf("expected sentinel error, got %v", err)
-			}
-			if gotAddr != tt.expected {
-				t.Fatalf("expected addr %q, got %q", tt.expected, gotAddr)
-			}
-		})
+func TestCloudListenAddress(t *testing.T) {
+	for _, tt := range []struct{ host, want string }{
+		{"", "127.0.0.1:18080"},
+		{" 0.0.0.0 ", "0.0.0.0:18080"},
+		{"[::1]", "[::1]:18080"},
+	} {
+		if got := cloudListenAddress(tt.host, 18080); got != tt.want {
+			t.Errorf("cloudListenAddress(%q) = %q, want %q", tt.host, got, tt.want)
+		}
 	}
 }
 
@@ -2363,6 +2343,45 @@ func TestProjectPolicyDeniedAuditsAuthorizationWithoutCredentials(t *testing.T) 
 			assertNoSensitiveAuditMetadata(t, event)
 			if strings.Contains(logBuf.String(), "managed-token") || strings.Count(logBuf.String(), "project authorization denied") != 1 {
 				t.Fatalf("expected one safe project authorization log line, got %q", logBuf.String())
+			}
+		})
+	}
+}
+
+// TestWithVersionProducesDisplayLabel pins the display mapping owned by
+// WithVersion. MountConfig.Version is rendered verbatim by the dashboard
+// chrome, so the option has to hand over an already display-ready identifier:
+// a semver build carries exactly one "v" regardless of the shape ldflags or
+// debug.ReadBuildInfo supplied, while a non-semver build identifier such as
+// "dev" must survive untouched (#1657).
+func TestWithVersionProducesDisplayLabel(t *testing.T) {
+	cases := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{name: "leading v is kept exactly once", in: "v3.0.0", want: "v3.0.0"},
+		{name: "bare semver gains one v", in: "3.0.0", want: "v3.0.0"},
+		{name: "surrounding whitespace is trimmed", in: "  v1.20.3-rc.1  ", want: "v1.20.3-rc.1"},
+		{name: "numeric leading identifier is preserved", in: "123abc", want: "123abc"},
+		{name: "prefixed invalid identifier is preserved", in: "v123abc", want: "v123abc"},
+		{name: "invalid identifier whitespace is trimmed", in: " 123abc \t", want: "123abc"},
+		{name: "prerelease and build gain prefix", in: "1.2.3-rc.1+build.7", want: "v1.2.3-rc.1+build.7"},
+		{name: "invalid prerelease is preserved", in: "1.2.3-01", want: "1.2.3-01"},
+		{name: "invalid build is preserved", in: "1.2.3+", want: "1.2.3+"},
+		{name: "abbreviated major gains prefix", in: "1", want: "v1"},
+		{name: "abbreviated minor stays valid", in: "v1.2", want: "v1.2"},
+		{name: "dev stays dev", in: "dev", want: "dev"},
+		{name: "nonnumeric leading v is preserved", in: "version-test", want: "version-test"},
+		{name: "single v is preserved", in: "v", want: "v"},
+		{name: "empty stays empty", in: "", want: ""},
+		{name: "only whitespace stays empty", in: "   ", want: ""},
+	}
+	for _, tt := range cases {
+		t.Run(tt.name, func(t *testing.T) {
+			srv := New(&fakeStore{}, fakeAuth{}, 0, WithVersion(tt.in))
+			if srv.version != tt.want {
+				t.Fatalf("CloudServer.version = %q, want %q (input=%q)", srv.version, tt.want, tt.in)
 			}
 		})
 	}

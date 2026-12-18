@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { runtimeMetadataResponse } from "./support/runtime-contract-fixture.mjs";
 import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
@@ -6,12 +7,17 @@ import { createInterface } from "node:readline";
 import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
+import { fileURLToPath } from "node:url";
 import { importPluginFromSandbox, PLUGIN_ROOT, withPluginSandbox } from "./plugin-sandbox.mjs";
 
 // The runtime context these fixtures hand the plugin still points at the checkout, because the
 // plugin only ever reads `cwd`. The module it loads comes from the sandbox, so nothing under the
 // checkout is written to or removed.
 const ROOT = PLUGIN_ROOT;
+
+// This isolated test worker models a primary runtime by default, regardless of its launcher.
+// Child-role scenarios below explicitly set and restore their own marker.
+delete process.env.GENTLE_PI_AGENTS_CHILD;
 
 function deferred() {
   let resolve;
@@ -51,6 +57,27 @@ async function loadPluginHarness(sandbox, appendEntry) {
   return { registeredTools, eventHandlers };
 }
 
+test("warning fixture completes under an inherited delegated-child role", () => {
+  const env = { ...process.env, GENTLE_PI_AGENTS_CHILD: "1" };
+  // A nested runner must execute its selected test, not inherit Node's worker context.
+  delete env.NODE_TEST_CONTEXT;
+  const result = spawnSync(process.execPath, [
+    "--test", "--test-reporter=tap", "--test-concurrency=1", "--test-timeout=4000",
+    "--test-name-pattern=^background warning routing: tui-server$",
+    fileURLToPath(import.meta.url),
+  ], { env, encoding: "utf8", timeout: 10000 });
+  assert.ifError(result.error);
+  assert.equal(result.signal, null);
+  assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
+  assert.equal(result.stderr, "");
+  assert.match(result.stdout, /ok 1 - background warning routing: tui-server/);
+  assert.match(result.stdout, /# tests 1\b/);
+  assert.match(result.stdout, /# pass 1\b/);
+  for (const counter of ["fail", "cancelled", "skipped"]) {
+    assert.match(result.stdout, new RegExp(`# ${counter} 0\\b`));
+  }
+});
+
 // Mode labels model documented hasUI capabilities; this is not a live RPC client test.
 for (const scenario of ["tui-server", "rpc-transport", "print", "json", "throwing-notifier", "missing-notifier", "incomplete-ui"]) {
   test(`background warning routing: ${scenario}`, async () => {
@@ -65,6 +92,7 @@ for (const scenario of ["tui-server", "rpc-transport", "print", "json", "throwin
     const started = deferred();
     globalThis.fetch = async (url, init = {}) => {
       const path = new URL(url).pathname;
+      if (path === "/runtime-contract") return runtimeMetadataResponse(path);
       if (path === "/project/current") return new Response('{"project":"engram"}');
       if (path === "/sessions") return new Response(JSON.stringify({ id: JSON.parse(init.body).id, status: "created" }), { status: 201 });
       if (path === "/prompts") {
@@ -87,7 +115,7 @@ for (const scenario of ["tui-server", "rpc-transport", "print", "json", "throwin
         };
         if (["missing-notifier", "incomplete-ui"].includes(scenario)) delete ctx.ui.notify;
         const capture = eventHandlers.get("before_agent_start")({ systemPrompt: "base", prompt: "a sufficiently long captured prompt" }, ctx);
-        await started.promise;
+        await waitFor(started.promise, `background warning routing: ${scenario}: prompt capture did not start`);
         // Another session event must not steal the suspended capture's diagnostic UI.
         const unrelated = runtimeContext("unrelated-session");
         unrelated.hasUI = true;
@@ -129,6 +157,7 @@ for (const failure of ["shutdown", "archive", "recovery"]) {
     process.stderr.write = (chunk) => { stderr.push(String(chunk)); return true; };
     globalThis.fetch = async (url, init = {}) => {
       const request = new URL(url);
+      if (request.pathname === "/runtime-contract") return runtimeMetadataResponse(request.pathname);
       calls.push({ path: request.pathname, method: init.method ?? "GET", query: request.searchParams, body: init.body ? JSON.parse(init.body) : undefined });
       if (request.pathname === failedPath) return new Response(JSON.stringify({ error: `${failure} rejected` }), { status: 503 });
       if (request.pathname === "/project/current") return new Response('{"project":"engram"}');
@@ -160,10 +189,13 @@ for (const failure of ["shutdown", "archive", "recovery"]) {
           const recovery = calls.find(({ path }) => path === "/context/compaction");
           assert.equal(recovery.query.get("session_id"), sessionId);
           const next = await eventHandlers.get("before_agent_start")({ systemPrompt: "base" }, owner);
-          assert.match(next.systemPrompt, failure === "archive" ? /FIRST ACTION REQUIRED/ : /already saved/);
-          assert.doesNotMatch(next.systemPrompt, /archive rejected|recovery rejected/);
+          assert.ok(next.message, "compaction guidance must be returned as a message");
+          assert.match(next.message.content, failure === "archive" ? /FIRST ACTION REQUIRED/ : /already saved/);
+          assert.doesNotMatch(next.message.content, /archive rejected|recovery rejected/);
           const consumed = await eventHandlers.get("before_agent_start")({ systemPrompt: "base" }, owner);
           assert.doesNotMatch(consumed.systemPrompt, /FIRST ACTION REQUIRED|already saved/);
+          assert.equal(consumed.message, undefined);
+          assert.equal(next.systemPrompt, consumed.systemPrompt, "recovery must not change the stable prefix");
         }
         assert.equal(stderr.length, 0);
         assert.equal(notifications.length, 1);
@@ -250,6 +282,52 @@ for (const capture of [undefined, true, false]) {
   });
 }
 
+test("registered Pi-native mem_save and mem_search forward an explicit trimmed org and omit a blank one", async () => {
+  const originalFetch = globalThis.fetch;
+  const keys = ["ENGRAM_URL", "ENGRAM_PROJECT", "GENTLE_PI_AGENTS_CHILD"];
+  const originalEnv = Object.fromEntries(keys.map((key) => [key, process.env[key]]));
+  process.env.ENGRAM_URL = "http://127.0.0.1:17437";
+  delete process.env.ENGRAM_PROJECT;
+  delete process.env.GENTLE_PI_AGENTS_CHILD;
+  const { calls, fetchStub } = recordingFetch([
+    { method: "GET", path: "/health", body: { capabilities: { isolated_session_registration: true } } },
+    { method: "GET", path: "/project/current", body: { project: "engram" } },
+    { method: "POST", path: "/sessions", body: {} },
+    { method: "POST", path: "/observations", status: 201, body: { id: 2, status: "saved" } },
+    { method: "GET", path: "/search", body: { results: [] } },
+  ]);
+  globalThis.fetch = fetchStub;
+  try {
+    await withPluginSandbox("engram-pi-save-org-", async ({ sandbox }) => {
+      const { eventHandlers, registeredTools } = await loadPluginHarness(sandbox);
+      const ctx = runtimeContext("save-org");
+      await eventHandlers.get("session_start")({}, ctx);
+      const save = async (params) => {
+        const result = await registeredTools.get("mem_save").execute("save-org", { title: "saved", content: "observation", ...params }, undefined, undefined, ctx);
+        assert.equal(result.isError, undefined, JSON.stringify(result));
+        return calls.filter(({ path }) => path === "/observations").at(-1).body;
+      };
+      assert.equal((await save({ org: "  acme  " })).org, "acme");
+      assert.equal(Object.hasOwn(await save({}), "org"), false, "an omitted org must not be sent");
+      assert.equal(Object.hasOwn(await save({ org: "   " }), "org"), false, "a blank org must not be sent");
+
+      const search = async (params) => {
+        const result = await registeredTools.get("mem_search").execute("search-org", { query: "auth", ...params }, undefined, undefined, ctx);
+        assert.equal(result.isError, undefined, JSON.stringify(result));
+        const searchCall = calls.filter(({ method, path }) => method === "GET" && path.startsWith("/search")).at(-1);
+        assert.ok(searchCall, "mem_search must call GET /search");
+        return new URL(`http://test${searchCall.path}`).searchParams;
+      };
+      assert.equal((await search({ org: "  acme  " })).get("org"), "acme");
+      assert.equal((await search({})).has("org"), false, "an omitted org must not be sent to GET /search");
+      assert.equal((await search({ org: "   " })).has("org"), false, "a blank org must not be sent to GET /search");
+    });
+  } finally {
+    globalThis.fetch = originalFetch;
+    for (const key of keys) { if (originalEnv[key] === undefined) delete process.env[key]; else process.env[key] = originalEnv[key]; }
+  }
+});
+
 for (const streamingBehavior of ["steer", "followUp"]) {
   test(`mem_save prompt capture queued consumption: ${streamingBehavior}`, async () => {
     const keys = ["ENGRAM_URL", "ENGRAM_PROJECT", "GENTLE_PI_AGENTS_CHILD"];
@@ -317,6 +395,7 @@ function recordingFetch(routes) {
   const fetchStub = async (url, init = {}) => {
     const method = init.method ?? "GET";
     const path = new URL(url).pathname + new URL(url).search;
+    if (path === "/runtime-contract") return runtimeMetadataResponse(path);
     const body = init.body ? JSON.parse(init.body) : undefined;
     calls.push({ method, path, body });
     const route = routes.find((candidate) => candidate.method === method && path.startsWith(candidate.path));
@@ -392,6 +471,7 @@ for (const scenario of [
         const writes = calls.filter(({ method, path }) => method === "POST" && path === "/prompts");
         assert.deepEqual(writes.map(({ body }) => body), scenario.capture ? [{
           session_id: sessionId, content: prompt, project: "engram",
+          project_provenance: { source: "unknown", directory: ctx.cwd },
         }] : [], "only human-authored prompts may be persisted, exactly once");
       });
     } finally {
@@ -450,6 +530,29 @@ test("Pi native saves persist under separate host sessions and stop on failed re
       const append = (customType, data) => entries.push({ type: "custom", customType, data });
       const { registeredTools, eventHandlers } = await loadPluginHarness(sandbox, append);
       const save = registeredTools.get("mem_save");
+      const suggest = registeredTools.get("mem_suggest_topic_key");
+      for (const params of [
+        { type: "architecture", title: "Auth model" },
+        { type: "bugfix", title: "Fix café / Unicode" },
+        { type: "decision", content: "Use SQLite for local state" },
+        { title: "X".repeat(120) },
+      ]) {
+        const direct = await fetch(`${url}/topic-keys/suggest`, {
+          method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(params),
+        });
+        assert.equal(direct.status, 200);
+        const expected = await direct.json();
+        const result = await suggest.execute("real-suggest", params, undefined, undefined, runtimeContext("pi-host-alpha"));
+        assert.notEqual(result.isError, true, result.content?.[0]?.text);
+        assert.deepEqual(result.details.data, expected);
+        if (params.title === "Auth model") assert.equal(expected.topic_key, "architecture/auth-model");
+      }
+      const rejected = await suggest.execute("empty-suggest", {}, undefined, undefined, runtimeContext("pi-host-alpha"));
+      assert.equal(rejected.isError, true);
+      assert.equal(rejected.details.http_status, 400);
+      const beforeSaves = await fetch(`${url}/observations?all_projects=true&limit=20`);
+      assert.equal(beforeSaves.status, 200);
+      assert.deepEqual(await beforeSaves.json(), [], "suggestions and rejected input must not create observations");
       const ids = ["pi-host-alpha", "pi-host-beta"];
       for (const [index, host] of [ids[0], ids[1], ids[0], ids[1]].entries()) {
         const result = await save.execute(`real-${index}`, {
@@ -471,6 +574,41 @@ test("Pi native saves persist under separate host sessions and stop on failed re
         assert.equal(row.session_id, ids[index % 2]);
         assert.notEqual(row.session_id, "model-foreign-session");
       }
+      // Recover verbatim stored prompts through the registered tool and real Go route.
+      const promptContent = `prompt-retrieval-orbit\n${"original 世界 ".repeat(150).trim()}`;
+      const promptSaved = await registeredTools.get("mem_save_prompt").execute("real-prompt-save", {
+        content: promptContent,
+      }, undefined, undefined, runtimeContext(ids[0]));
+      assert.notEqual(promptSaved.isError, true, promptSaved.content?.[0]?.text);
+      const searchPrompts = registeredTools.get("mem_search_prompts");
+      for (const selectors of [{}, { project: "pi-persistence-test" }, { all_projects: true }]) {
+        const result = await searchPrompts.execute("real-prompt-search", {
+          query: "prompt-retrieval-orbit", limit: 5, ...selectors,
+        }, undefined, undefined, runtimeContext(ids[0]));
+        assert.notEqual(result.isError, true, result.content?.[0]?.text);
+        const query = new URLSearchParams({ q: "prompt-retrieval-orbit", limit: "5" });
+        if (selectors.all_projects) query.set("all_projects", "true");
+        else query.set("project", "pi-persistence-test");
+        const direct = await fetch(`${url}/prompts/search?${query}`);
+        assert.equal(direct.status, 200);
+        assert.deepEqual(result.details.data, await direct.json());
+        assert.equal(result.details.data.length, 1);
+        assert.equal(result.details.data[0].content, promptContent);
+        assert.equal(result.details.data[0].session_id, ids[0]);
+      }
+      const promptState = async () => Promise.all(["/prompts/recent?all_projects=true&limit=100", "/stats?all_projects=true"].map(async path => {
+        const response = await fetch(`${url}${path}`);
+        assert.equal(response.status, 200);
+        return response.json();
+      }));
+      const beforePromptRefusal = await promptState();
+      const promptRefusal = await searchPrompts.execute("real-prompt-conflict", {
+        query: "prompt-retrieval-orbit", project: "pi-persistence-test", all_projects: true,
+      }, undefined, undefined, runtimeContext(ids[0]));
+      assert.equal(promptRefusal.isError, true);
+      assert.equal(promptRefusal.details.http_status, 400);
+      assert.match(promptRefusal.content[0].text, /project and all_projects cannot be used together/);
+      assert.deepEqual(await promptState(), beforePromptRefusal, "rejected search leaves prompts and counters unchanged");
       // Exercise cross-project routing against the same real core, not a wire-only stub.
       const runtimeBefore = await (await fetch(`${url}/sessions/${ids[0]}`)).json();
       const foreign = await save.execute("real-foreign", {
@@ -748,6 +886,7 @@ test("fresh Pi state honors a structured session-project conflict without captur
   process.env.ENGRAM_URL = "http://127.0.0.1:17437";
   globalThis.fetch = async (url, init = {}) => {
     const path = new URL(url).pathname;
+    if (path === "/runtime-contract") return runtimeMetadataResponse(path);
     const method = init.method ?? "GET";
     const body = init.body ? JSON.parse(init.body) : undefined;
     calls.push({ method, path, body });
@@ -835,7 +974,8 @@ test("registered Pi-native mem_search reports native provider transport failure"
   const originalFetch = globalThis.fetch;
   const originalUrl = process.env.ENGRAM_URL;
   process.env.ENGRAM_URL = "http://127.0.0.1:17437";
-  globalThis.fetch = async () => {
+  globalThis.fetch = async (url) => {
+    if (new URL(url).pathname === "/runtime-contract") return runtimeMetadataResponse("/runtime-contract");
     throw new Error("connection refused");
   };
 
@@ -885,6 +1025,7 @@ test("a malformed 200 Pi response is a tool error rather than a successful null 
     const path = new URL(url).pathname;
     if (path === "/health") return new Response(JSON.stringify({ status: "ok" }));
     if (path === "/project/current") return new Response(JSON.stringify({ project: "engram" }));
+    if (path === "/runtime-contract") return runtimeMetadataResponse(path);
     if (path === "/search") return new Response('{"observations":', { status: 200, headers: { "Content-Type": "application/json" } });
     throw new Error(`unexpected request: ${url}`);
   };
@@ -920,6 +1061,7 @@ test("a 204 Pi response is a successful null without JSON parsing", async () => 
     const path = new URL(url).pathname;
     if (path === "/health") return new Response(JSON.stringify({ status: "ok" }));
     if (path === "/project/current") return new Response(JSON.stringify({ project: "engram" }));
+    if (path === "/runtime-contract") return runtimeMetadataResponse(path);
     if (path === "/search") return new Response(null, { status: 204 });
     throw new Error(`unexpected request: ${url}`);
   };
@@ -954,6 +1096,7 @@ test("a successful empty Pi search presents no memories found", async () => {
     const path = new URL(url).pathname;
     if (path === "/health") return new Response(JSON.stringify({ status: "ok" }));
     if (path === "/project/current") return new Response(JSON.stringify({ project: "engram" }));
+    if (path === "/runtime-contract") return runtimeMetadataResponse(path);
     if (path === "/search") return new Response(JSON.stringify([]), { headers: { "Content-Type": "application/json" } });
     throw new Error(`unexpected request: ${url}`);
   };
@@ -988,6 +1131,7 @@ test("a timed-out Pi request cannot make a concurrent JSON-null request unavaila
   const nullRequestStarted = deferred();
   globalThis.fetch = async (url) => {
     const request = new URL(url);
+    if (request.pathname === "/runtime-contract") return runtimeMetadataResponse(request.pathname);
     if (request.pathname === "/health") return new Response(JSON.stringify({ status: "ok" }));
     if (request.pathname === "/project/current") return new Response(JSON.stringify({ project: "engram" }));
     if (request.pathname === "/search" && request.searchParams.get("q") === "json-null") {
@@ -1114,7 +1258,7 @@ test("registered Pi-native mem_context forwards optional bounds and compact mode
   }
 });
 
-test("Pi doctor forwards its resolved project while preserving global review and stats contracts", async () => {
+test("Pi doctor forwards its resolved project while preserving global review contracts", async () => {
   const originalFetch = globalThis.fetch;
   const originalUrl = process.env.ENGRAM_URL;
   process.env.ENGRAM_URL = "http://127.0.0.1:17437";
@@ -1126,7 +1270,6 @@ test("Pi doctor forwards its resolved project while preserving global review and
     { method: "GET", path: "/review", body: { observations: [] } },
     { method: "GET", path: "/review", body: { observations: [] } },
     { method: "POST", path: "/review/mark_reviewed", body: { state: "active" } },
-    { method: "GET", path: "/stats", body: { total_observations: 2 } },
   ]);
   globalThis.fetch = fetchStub;
 
@@ -1143,13 +1286,11 @@ test("Pi doctor forwards its resolved project while preserving global review and
       await registeredTools.get("mem_review").execute("review", { action: "list" }, undefined, undefined, ctx);
       await registeredTools.get("mem_review").execute("review-filtered", { action: "list", project: "override-project" }, undefined, undefined, ctx);
       await registeredTools.get("mem_review").execute("mark-reviewed", { action: "mark_reviewed", observation_id: 42 }, undefined, undefined, ctx);
-      await registeredTools.get("mem_stats").execute("stats", {}, undefined, undefined, ctx);
 
       const search = calls.find((call) => call.path.startsWith("/search"));
       const doctor = calls.find((call) => call.path.startsWith("/doctor"));
       const reviews = calls.filter((call) => call.method === "GET" && call.path.startsWith("/review"));
       const markReviewed = calls.find((call) => call.method === "POST" && call.path.startsWith("/review/mark_reviewed"));
-      const stats = calls.find((call) => call.path.startsWith("/stats"));
       assert.match(search.path, /project=override-project/);
       assert.match(doctor.path, /project=override-project/);
       assert.equal(reviews.length, 2);
@@ -1160,7 +1301,6 @@ test("Pi doctor forwards its resolved project while preserving global review and
       assert.equal(filteredReviewQuery.get("project"), "override-project");
       assert.equal(filteredReviewQuery.has("all_projects"), false);
       assert.equal(new URL(`http://test${markReviewed.path}`).searchParams.get("project"), "override-project");
-      assert.equal(new URL(`http://test${stats.path}`).searchParams.get("all_projects"), "true");
     });
   } finally {
     globalThis.fetch = originalFetch;
@@ -1220,6 +1360,7 @@ test("session-attributed Pi writes bind to acknowledged runtime identity and ret
   const sessionBodies = [];
   globalThis.fetch = async (url, init) => {
     const path = new URL(url).pathname;
+    if (path === "/runtime-contract") return runtimeMetadataResponse(path);
     if (path === "/health") return { ok: true, async json() { return { status: "ok" }; } };
     if (path === "/project/current") {
       return { ok: true, async json() { return { project: "pi", project_source: "dir_basename", project_path: ROOT }; } };
@@ -1288,6 +1429,7 @@ test("repeated Pi session-attributed writes renew the runtime lease and coalesce
   const observationBodies = [];
   globalThis.fetch = async (url, init) => {
     const path = new URL(url).pathname;
+    if (path === "/runtime-contract") return runtimeMetadataResponse(path);
     if (path === "/health") return { ok: true, async json() { return { status: "ok" }; } };
     if (path === "/project/current") return { ok: true, async json() { return { project: "pi", project_source: "dir_basename", project_path: ROOT }; } };
     if (path === "/sessions") {
@@ -1341,6 +1483,7 @@ test("parallel first-use writes share one acknowledged registration and keep it 
   const writeRequests = [];
   globalThis.fetch = async (url, init) => {
     const path = new URL(url).pathname;
+    if (path === "/runtime-contract") return runtimeMetadataResponse(path);
     if (path === "/health") return { ok: true, async json() { return { status: "ok" }; } };
     if (path === "/project/current") {
       return { ok: true, async json() { return { project: "pi", project_source: "dir_basename", project_path: ROOT }; } };
@@ -1396,6 +1539,7 @@ test("concurrent explicit projects cannot share an in-flight effective registrat
   const writes = [];
   globalThis.fetch = async (url, init = {}) => {
     const path = new URL(url).pathname;
+    if (path === "/runtime-contract") return runtimeMetadataResponse(path);
     if (path === "/health") return new Response(JSON.stringify({ status: "ok", capabilities: { isolated_session_registration: true } }));
     if (path === "/project/current") return new Response(JSON.stringify({ project: "project-a" }));
     if (path === "/sessions") {
@@ -1448,6 +1592,7 @@ test("shared registration failure rejects parallel writes and a later call retri
   const writeRequests = [];
   globalThis.fetch = async (url, init) => {
     const path = new URL(url).pathname;
+    if (path === "/runtime-contract") return runtimeMetadataResponse(path);
     if (path === "/health") return { ok: true, async json() { return { status: "ok" }; } };
     if (path === "/project/current") {
       return { ok: true, async json() { return { project: "pi", project_source: "dir_basename", project_path: ROOT }; } };
@@ -1519,6 +1664,7 @@ test("an opaque runtime session ID stays byte-identical through registration, co
   const observationBodies = [];
   globalThis.fetch = async (url, init) => {
     const path = new URL(url).pathname;
+    if (path === "/runtime-contract") return runtimeMetadataResponse(path);
     if (path === "/health") return { ok: true, async json() { return { status: "ok" }; } };
     if (path === "/project/current") {
       return { ok: true, async json() { return { project: "pi", project_source: "dir_basename", project_path: ROOT }; } };
@@ -1565,7 +1711,7 @@ test("an opaque runtime session ID stays byte-identical through registration, co
       assert.equal(compactionSummary.session_id, runtimeSessionId, "compaction must attribute the summary to the exact identity");
 
       await eventHandlers.get("session_shutdown")({}, ctx);
-      assert.deepEqual(sessionEndBodies, [{ summary: "" }], "shutdown must end the exact registered runtime session");
+      assert.deepEqual(sessionEndBodies, [{ summary: "", project_provenance: { source: "dir_basename", directory: ctx.cwd } }], "shutdown must end the exact registered runtime session");
       assert.deepEqual(sessionEndMethods, ["POST"], "shutdown must use the session-end POST contract");
       await eventHandlers.get("session_shutdown")({}, ctx);
       assert.equal(sessionEndBodies.length, 1, "repeated shutdown must not end an already discarded session twice");
@@ -1622,6 +1768,7 @@ test("separate plugin graphs converge on a server-selected continuation", async 
   let originals = 0;
   globalThis.fetch = async (url, init = {}) => {
     const path = new URL(url).pathname;
+    if (path === "/runtime-contract") return runtimeMetadataResponse(path);
     const body = init.body ? JSON.parse(init.body) : undefined;
     calls.push({ path, body });
     if (path === "/health") return new Response(JSON.stringify({ capabilities: { root_session_resume: true } }));
@@ -1632,6 +1779,7 @@ test("separate plugin graphs converge on a server-selected continuation", async 
       assert.equal(body.resume, true);
       return new Response(JSON.stringify({ id: "dual:resume:2", status: "created" }));
     }
+    if (path === "/observations") return new Response(JSON.stringify({ id: 1, status: "saved" }));
     return new Response(JSON.stringify({ id: body?.id, status: "created" }));
   };
   const entries = [];
@@ -1680,6 +1828,7 @@ test("simultaneous foreign projects honor core continuation ownership", async ()
   let originals = 0;
   globalThis.fetch = async (url, init = {}) => {
     const path = new URL(url).pathname;
+    if (path === "/runtime-contract") return runtimeMetadataResponse(path);
     const body = init.body ? JSON.parse(init.body) : undefined;
     calls.push({ path, body });
     // Without a resolved owner, each explicit project may claim the runtime identity itself.
@@ -1691,6 +1840,7 @@ test("simultaneous foreign projects honor core continuation ownership", async ()
         ? new Response(JSON.stringify({ id: "foreign-dual:resume:2", status: "created" }))
         : new Response(JSON.stringify({ code: "session_project_conflict", session_id: body.id, owner_project: "alpha", requested_project: "beta" }), { status: 409 });
     }
+    if (path === "/observations") return new Response(JSON.stringify({ id: 1, status: "saved" }));
     return new Response(JSON.stringify({ id: body?.id, status: "created" }));
   };
   const entries = [];
@@ -1740,6 +1890,7 @@ test("shutdown bounds project lookup for an owned pending replacement in a fresh
   const calls = [];
   globalThis.fetch = async (url, init = {}) => {
     const path = new URL(url).pathname;
+    if (path === "/runtime-contract") return runtimeMetadataResponse(path);
     calls.push(path);
     if (path !== "/project/current") throw new Error(`Unexpected shutdown request: ${path}`);
     if (!init.signal) return null; // RED: the old lookup repeats five times without a shutdown signal.
@@ -1785,6 +1936,7 @@ test("an ownerless pending replacement cannot be adopted or ended by a foreign p
   const entries = [];
   globalThis.fetch = async (url, init = {}) => {
     const path = new URL(url).pathname;
+    if (path === "/runtime-contract") return runtimeMetadataResponse(path);
     const body = init.body ? JSON.parse(init.body) : undefined;
     calls.push({ path, body });
     // Without a resolved owner, the explicit project may try to claim the runtime identity itself.
@@ -1837,6 +1989,7 @@ test("an ownerless pending replacement is not registered on first use", async ()
   const calls = [];
   globalThis.fetch = async (url, init = {}) => {
     const path = new URL(url).pathname;
+    if (path === "/runtime-contract") return runtimeMetadataResponse(path);
     calls.push({ path, body: init.body ? JSON.parse(init.body) : undefined });
     if (path === "/project/current") return new Response(JSON.stringify({ project: "project-a" }));
     return new Response(JSON.stringify({ status: "created" }));
@@ -1896,6 +2049,7 @@ test("root resume compatibility negotiates support and fails closed", async () =
         const calls = [];
         globalThis.fetch = async (url, init = {}) => {
           const path = new URL(url).pathname;
+          if (path === "/runtime-contract") return runtimeMetadataResponse(path);
           const body = init.body ? JSON.parse(init.body) : undefined;
           calls.push({ path, body });
           if (path === "/health") return new Response(JSON.stringify(health), { status: healthStatus });
@@ -1907,6 +2061,7 @@ test("root resume compatibility negotiates support and fails closed", async () =
             }
             return new Response(JSON.stringify({ id: activeMapping ? persistedID : fresh ? runtimeID : `${runtimeID}:resume:3`, status: "created" }));
           }
+          if (path === "/observations") return new Response(JSON.stringify({ id: 1, status: "saved" }));
           return new Response(JSON.stringify({ status: "ok" }));
         };
         const ctx = runtimeContext(runtimeID);
@@ -1916,7 +2071,7 @@ test("root resume compatibility negotiates support and fails closed", async () =
           const result = await registeredTools.get("mem_save").execute("compat", { title: "compat", content: "compat" }, undefined, undefined, ctx);
           assert.equal(!!result.isError, !supported && !fresh && !activeMapping, JSON.stringify({ health, mode, result }));
           if (!supported && !fresh && !activeMapping) {
-            assert.match(JSON.stringify(result), /gentle-engram 0\.3\.0/);
+            assert.match(JSON.stringify(result), /gentle-engram 0\.5\.1/);
             assert.match(JSON.stringify(result), /core .*root_session_resume.*3\.0\.0.*[Uu]pgrade/);
             assert.equal(calls.filter(({ path }) => path === "/observations").length, 0);
             assert.ok(calls.filter(({ path }) => path === "/sessions").every(({ body }) => !body.resume));
@@ -1929,6 +2084,80 @@ test("root resume compatibility negotiates support and fails closed", async () =
       }
     }
   } finally {
+    globalThis.fetch = originalFetch;
+    if (originalUrl === undefined) delete process.env.ENGRAM_URL;
+    else process.env.ENGRAM_URL = originalUrl;
+  }
+});
+
+test("retired sandbox self-heal cannot consume lost-ack capability evidence", async () => {
+  const originalFetch = globalThis.fetch;
+  const originalUrl = process.env.ENGRAM_URL;
+  process.env.ENGRAM_URL = "http://127.0.0.1:17437";
+  let retiredClock;
+  try {
+    const refuse = async (url) => {
+      if (new URL(url).pathname === "/runtime-contract") return runtimeMetadataResponse("/runtime-contract");
+      if (new URL(url).pathname === "/project/current") return new Response('{"project":"retry-project"}');
+      throw new Error("connection refused");
+    };
+    globalThis.fetch = refuse;
+    await withPluginSandbox("engram-pi-retired-heal-", async ({ sandbox, clock }) => {
+      retiredClock = clock;
+      const { registeredTools } = await loadPluginHarness(sandbox);
+      const refused = await registeredTools.get("mem_search").execute("refused", { query: "outage", project: "retry-project" }, undefined, undefined, runtimeContext("retired"));
+      assert.equal(refused.isError, true);
+      assert.equal(clock.pending(), 1, JSON.stringify(refused));
+      let liveHealth = 0;
+      globalThis.fetch = async (url) => {
+        assert.equal(new URL(url).pathname, "/health", "live heal must only probe health");
+        liveHealth++;
+        return new Response('{}');
+      };
+      await clock.advance();
+      assert.equal(liveHealth, 1, "a live sandbox retains ordinary self-heal policy");
+      assert.equal(clock.pending(), 0);
+      globalThis.fetch = refuse;
+      const again = await registeredTools.get("mem_search").execute("refused-again", { query: "outage", project: "retry-project" }, undefined, undefined, runtimeContext("retired"));
+      assert.equal(again.isError, true);
+      assert.equal(clock.pending(), 1, "retirement must cancel a newly scheduled heal");
+    }, { controlledDelay: 5000 });
+
+    let healthChecks = 0;
+    const posts = [];
+    const writes = [];
+    const entries = [];
+    globalThis.fetch = async (url, init = {}) => {
+      const path = new URL(url).pathname;
+      if (path === "/runtime-contract") return runtimeMetadataResponse(path);
+      const body = init.body ? JSON.parse(init.body) : undefined;
+      if (path === "/health") return new Response(JSON.stringify({ capabilities: { root_session_resume: healthChecks++ !== 0 } }));
+      if (path === "/project/current") return new Response('{"project":"retry-project"}');
+      if (path === "/sessions") {
+        posts.push(body);
+        return new Response(posts.length === 1 ? "truncated acknowledgement" : JSON.stringify({ id: body.id, status: "created" }));
+      }
+      if (path === "/observations") {
+        writes.push(body);
+        return new Response('{"id":1,"status":"saved"}');
+      }
+      return new Response('{}');
+    };
+    await withPluginSandbox("engram-pi-after-heal-", async ({ sandbox }) => {
+      const { registeredTools } = await loadPluginHarness(sandbox, (customType, data) => entries.push({ type: "custom", customType, data }));
+      await retiredClock.advance();
+      const ctx = runtimeContext("retry-compat");
+      ctx.sessionManager.getBranch = () => entries;
+      const result = await registeredTools.get("mem_save").execute("lost-ack", { title: "retry", content: "retry" }, undefined, undefined, ctx);
+      assert.equal(result.isError, true, JSON.stringify({ healthChecks, result }));
+      assert.match(JSON.stringify(result), /resume support changed.*retry/i);
+      assert.deepEqual(posts.map(({ resume }) => resume), [false]);
+      assert.equal(writes.length, 0);
+      assert.equal(entries.length, 0, "lost acknowledgement must not adopt an identity");
+      assert.equal(healthChecks, 2, "retired heal must not consume the new stub's health evidence");
+    });
+  } finally {
+    retiredClock?.dispose();
     globalThis.fetch = originalFetch;
     if (originalUrl === undefined) delete process.env.ENGRAM_URL;
     else process.env.ENGRAM_URL = originalUrl;
@@ -1956,6 +2185,7 @@ test("root resume compatibility pins retry support after lost acknowledgement", 
       let healthChecks = 0;
       globalThis.fetch = async (url, init = {}) => {
         const path = new URL(url).pathname;
+        if (path === "/runtime-contract") return runtimeMetadataResponse(path);
         const body = init.body ? JSON.parse(init.body) : undefined;
         if (path === "/health") {
           const support = healthChecks++ === 0 ? initial : next;
@@ -1969,7 +2199,10 @@ test("root resume compatibility pins retry support after lost acknowledgement", 
           if (posts.length === 1) return new Response("truncated acknowledgement");
           return new Response(JSON.stringify({ id: initial ? `${runtimeID}:resume:3` : runtimeID, status: "created" }));
         }
-        if (path === "/observations") writes.push(body);
+        if (path === "/observations") {
+          writes.push(body);
+          return new Response(JSON.stringify({ id: 1, status: "saved" }));
+        }
         return new Response(JSON.stringify({ status: "ok" }));
       };
       const ctx = runtimeContext(runtimeID);
@@ -2005,6 +2238,7 @@ test("resumed quit adopts core numeric identities and reload retains the persist
   const ended = new Set();
   globalThis.fetch = async (url, init = {}) => {
     const path = new URL(url).pathname;
+    if (path === "/runtime-contract") return runtimeMetadataResponse(path);
     const body = init.body ? JSON.parse(init.body) : undefined;
     calls.push({ path, body });
     if (path === "/health") return new Response(JSON.stringify({ version: "3.0.0" }));
@@ -2014,6 +2248,7 @@ test("resumed quit adopts core numeric identities and reload retains the persist
       const id = ended.has(body.id) ? (ended.has("resumed:resume:2") ? "resumed:resume:3" : "resumed:resume:2") : body.id;
       return new Response(JSON.stringify({ id, status: "created" }), { status: 201 });
     }
+    if (path === "/observations") return new Response(JSON.stringify({ id: 1, status: "saved" }), { status: 201 });
     if (path.startsWith("/sessions/") && path.endsWith("/end")) ended.add(decodeURIComponent(path.slice(10, -4)));
     return new Response(JSON.stringify({ status: "ok" }), { status: 200 });
   };
@@ -2048,7 +2283,8 @@ test("resumed quit adopts core numeric identities and reload retains the persist
       assert.ok(archive, "resumed compaction must archive its summary");
       assert.equal(archive.body.session_id, effectiveID);
       const recovered = await second.eventHandlers.get("before_agent_start")({ systemPrompt: "base" }, ctx);
-      assert.match(recovered.systemPrompt, /already saved/);
+      assert.ok(recovered.message, "resumed compaction must return a recovery message");
+      assert.match(recovered.message.content, /already saved/);
       assert.ok(entries.length);
       const third = await loadPluginHarness(sandbox, appendEntry);
       await third.eventHandlers.get("session_start")({ reason: "reload" }, ctx);
@@ -2087,10 +2323,12 @@ test("Pi-native explicit end targets the registered resumed identity, not the ho
   ctx.sessionManager.getBranch = () => entries;
   globalThis.fetch = async (url, init = {}) => {
     const path = new URL(url).pathname;
+    if (path === "/runtime-contract") return runtimeMetadataResponse(path);
     const body = init.body ? JSON.parse(init.body) : undefined;
     calls.push({ method: init.method ?? "GET", path, body });
     if (path === "/project/current") return new Response(JSON.stringify({ project: "resume-project" }));
     if (path === "/sessions") return new Response(JSON.stringify({ id: "explicit-resume:resume:2", status: "created" }));
+    if (path === "/observations") return new Response(JSON.stringify({ id: 1, status: "saved" }));
     return new Response(JSON.stringify({ status: "ok" }));
   };
   try {
@@ -2135,6 +2373,7 @@ test("ambiguous resumed explicit end leaves its pending reservation intact; JSON
   let endAttempts = 0;
   globalThis.fetch = async (url, init = {}) => {
     const path = new URL(url).pathname;
+    if (path === "/runtime-contract") return runtimeMetadataResponse(path);
     if (path === "/project/current") return new Response(JSON.stringify({ project: "resume-project" }));
     if (path === "/sessions") return new Response(JSON.stringify({ id: effectiveID, status: "created" }));
     if (path === "/observations") return new Response(JSON.stringify({ id: 1 }));
@@ -2183,6 +2422,7 @@ test("Pi-native explicit end in a new graph confirms prior pending ownership bef
   let conflict = false;
   globalThis.fetch = async (url, init = {}) => {
     const path = new URL(url).pathname;
+    if (path === "/runtime-contract") return runtimeMetadataResponse(path);
     calls.push(path);
     if (path === "/project/current") return new Response(JSON.stringify({ project: "local-project" }));
     if (path === "/sessions") return conflict
@@ -2247,6 +2487,7 @@ test("ambiguous legacy mapping registration reuses its persisted identity and en
   const attempts = new Map();
   globalThis.fetch = async (url, init = {}) => {
     const path = new URL(url).pathname;
+    if (path === "/runtime-contract") return runtimeMetadataResponse(path);
     const body = init.body ? JSON.parse(init.body) : undefined;
     calls.push({ path, body });
     if (path === "/project/current") return new Response(JSON.stringify({ project: "resume-project" }));
@@ -2256,6 +2497,7 @@ test("ambiguous legacy mapping registration reuses its persisted identity and en
       attempts.set(body.id, count);
       if (count <= 4) throw new Error("response lost after server created session");
     }
+    if (path === "/observations") return new Response(JSON.stringify({ id: 1, status: "saved" }));
     return new Response(JSON.stringify({ id: body?.id, status: "created" }));
   };
   try {
@@ -2303,6 +2545,7 @@ test("a legacy pending mapping cannot be claimed by another project after pre-di
   let failedReplacementAttempts = 0;
   globalThis.fetch = async (url, init = {}) => {
     const path = new URL(url).pathname;
+    if (path === "/runtime-contract") return runtimeMetadataResponse(path);
     const body = init.body ? JSON.parse(init.body) : undefined;
     calls.push({ path, body });
     if (path === "/health") return new Response(JSON.stringify({ status: "ok", capabilities: { isolated_session_registration: true } }));
@@ -2314,6 +2557,7 @@ test("a legacy pending mapping cannot be claimed by another project after pre-di
       failure.code = "ENETUNREACH";
       throw failure;
     }
+    if (path === "/observations") return new Response(JSON.stringify({ id: 1, status: "saved" }));
     return new Response(JSON.stringify({ id: body?.id, status: "created" }));
   };
   try {
@@ -2351,11 +2595,13 @@ test("two module graphs coalesce concurrent pending replacement shutdown", async
   const calls = [];
   globalThis.fetch = async (url, init = {}) => {
     const path = new URL(url).pathname;
+    if (path === "/runtime-contract") return runtimeMetadataResponse(path);
     const body = init.body ? JSON.parse(init.body) : undefined;
     calls.push({ path, body });
     if (path === "/project/current") return new Response(JSON.stringify({ project: "owner" }));
     if (path === "/sessions") return new Response(JSON.stringify({ id: body.id === "parallel" ? "parallel:resume:2" : body.id, status: "created" }));
     if (path.endsWith("/end")) { entered.resolve(); await release.promise; }
+    if (path === "/observations") return new Response(JSON.stringify({ id: 1, status: "saved" }));
     return new Response(JSON.stringify({ status: "ok" }));
   };
   const entries = [];
@@ -2406,10 +2652,12 @@ test("a peer graph cannot revive a closed replacement without explicit session_s
   let pausePeer = false;
   globalThis.fetch = async (url, init = {}) => {
     const path = new URL(url).pathname;
+    if (path === "/runtime-contract") return runtimeMetadataResponse(path);
     const body = init.body ? JSON.parse(init.body) : undefined;
     calls.push({ path, body });
     if (path === "/project/current") return new Response(JSON.stringify({ project: "owner" }));
     if (pausePeer && path === "/sessions") { entered.resolve(); await release.promise; }
+    if (path === "/observations") return new Response(JSON.stringify({ id: 1, status: "saved" }));
     return new Response(JSON.stringify({ id: body?.id === "closed-peer" ? "closed-peer:resume:2" : body?.id, status: "created" }));
   };
   const entries = [];
@@ -2466,6 +2714,7 @@ test("passive capture does not dispatch after a peer closes during body construc
   const calls = [];
   globalThis.fetch = async (url, init = {}) => {
     const path = new URL(url).pathname;
+    if (path === "/runtime-contract") return runtimeMetadataResponse(path);
     const body = init.body ? JSON.parse(init.body) : undefined;
     calls.push(path);
     if (path === "/project/current") return new Response(JSON.stringify({ project: "owner" }));
@@ -2513,6 +2762,7 @@ test("concurrent uncertain replacement end stays pending and a fresh graph retri
   const effectiveID = `${runtimeID}:resume:reserved`;
   globalThis.fetch = async (url) => {
     const path = new URL(url).pathname;
+    if (path === "/runtime-contract") return runtimeMetadataResponse(path);
     calls.push(path);
     if (path === "/project/current") return new Response(JSON.stringify({ project: "owner" }));
     if (path === `/sessions/${encodeURIComponent(effectiveID)}/end`) {
@@ -2573,6 +2823,7 @@ test("foreign resolved graph cannot end an explicitly owned pending replacement"
   const calls = [];
   globalThis.fetch = async (url, init = {}) => {
     const path = new URL(url).pathname;
+    if (path === "/runtime-contract") return runtimeMetadataResponse(path);
     calls.push(path);
     if (path === "/project/current") return new Response(JSON.stringify({ project: "foreign" }));
     return new Response(JSON.stringify({ status: "created" }));
@@ -2604,9 +2855,11 @@ test("confirmed replacement end clears pending state across repeated shutdown an
   const calls = [];
   globalThis.fetch = async (url, init = {}) => {
     const path = new URL(url).pathname;
+    if (path === "/runtime-contract") return runtimeMetadataResponse(path);
     const body = init.body ? JSON.parse(init.body) : undefined;
     calls.push({ path, body });
     if (path === "/project/current") return new Response(JSON.stringify({ project: "resume-project" }));
+    if (path === "/observations") return new Response(JSON.stringify({ id: 1, status: "saved" }));
     return new Response(JSON.stringify({ id: body?.id === "repeat-end" ? "repeat-end:resume:2" : body?.id, status: "created" }));
   };
   try {
@@ -2641,10 +2894,12 @@ test("an unconfirmed replacement end retains pending state for a later shutdown"
   const calls = [];
   globalThis.fetch = async (url, init = {}) => {
     const path = new URL(url).pathname;
+    if (path === "/runtime-contract") return runtimeMetadataResponse(path);
     const body = init.body ? JSON.parse(init.body) : undefined;
     calls.push({ path, body });
     if (path === "/project/current") return new Response(JSON.stringify({ project: "resume-project" }));
     if (path.endsWith("/end") && calls.filter(({ path: requested }) => requested.endsWith("/end")).length === 1) throw new Error("end response lost");
+    if (path === "/observations") return new Response(JSON.stringify({ id: 1, status: "saved" }));
     return new Response(JSON.stringify({ id: body?.id === "uncertain-end" ? "uncertain-end:resume:2" : body?.id, status: "created" }));
   };
   try {
@@ -2680,6 +2935,7 @@ test("a concurrent foreign-project caller cannot revoke the pending owner's shut
   const calls = [];
   globalThis.fetch = async (url, init = {}) => {
     const path = new URL(url).pathname;
+    if (path === "/runtime-contract") return runtimeMetadataResponse(path);
     const body = init.body ? JSON.parse(init.body) : undefined;
     calls.push({ path, body });
     if (path === "/health") return new Response(JSON.stringify({ status: "ok", capabilities: { isolated_session_registration: true } }));
@@ -2689,6 +2945,7 @@ test("a concurrent foreign-project caller cannot revoke the pending owner's shut
       started.resolve();
       await gate.promise;
     }
+    if (path === "/observations") return new Response(JSON.stringify({ id: 1, status: "saved" }));
     return new Response(JSON.stringify({ id: body?.id, status: "created" }));
   };
   try {
@@ -2732,6 +2989,7 @@ test("a later ownership conflict on an uncertain replacement revokes shutdown en
   let replacementAttempts = 0;
   globalThis.fetch = async (url, init = {}) => {
     const path = new URL(url).pathname;
+    if (path === "/runtime-contract") return runtimeMetadataResponse(path);
     const body = init.body ? JSON.parse(init.body) : undefined;
     calls.push({ path, body });
     if (path === "/project/current") return new Response(JSON.stringify({ project: "resume-project" }));
@@ -2777,6 +3035,7 @@ test("a rejected replacement ownership never authorizes shutdown end", async () 
   const calls = [];
   globalThis.fetch = async (url, init = {}) => {
     const path = new URL(url).pathname;
+    if (path === "/runtime-contract") return runtimeMetadataResponse(path);
     const body = init.body ? JSON.parse(init.body) : undefined;
     calls.push({ path, body });
     if (path === "/project/current") return new Response(JSON.stringify({ project: "resume-project" }));
@@ -2813,6 +3072,7 @@ test("a persisted uncertain replacement ends after extension reload without anot
   const calls = [];
   globalThis.fetch = async (url, init = {}) => {
     const path = new URL(url).pathname;
+    if (path === "/runtime-contract") return runtimeMetadataResponse(path);
     const body = init.body ? JSON.parse(init.body) : undefined;
     calls.push({ path, body });
     if (path === "/project/current") return new Response(JSON.stringify({ project: "resume-project" }));
@@ -2853,6 +3113,7 @@ test("shutdown waits for resumed registration and rejects attributed writes", as
   const calls = [];
   globalThis.fetch = async (url, init = {}) => {
     const path = new URL(url).pathname;
+    if (path === "/runtime-contract") return runtimeMetadataResponse(path);
     const body = init.body ? JSON.parse(init.body) : undefined;
     calls.push({ path, body });
     if (path === "/project/current") return new Response(JSON.stringify({ project: "resume-project" }));
@@ -2861,6 +3122,7 @@ test("shutdown waits for resumed registration and rejects attributed writes", as
       await gate.promise;
       return new Response(JSON.stringify({ id: "overlap:resume:2", status: "created" }));
     }
+    if (path === "/observations") return new Response(JSON.stringify({ id: 1, status: "saved" }));
     return new Response(JSON.stringify({ status: "ok" }));
   };
   const entries = [];
@@ -2909,6 +3171,7 @@ test("fallback from ended mapping to live root supersedes identity for writes an
       const calls = [];
       globalThis.fetch = async (url, init = {}) => {
         const path = new URL(url).pathname;
+        if (path === "/runtime-contract") return runtimeMetadataResponse(path);
         const body = init.body ? JSON.parse(init.body) : undefined;
         calls.push({ path, body });
         if (path === "/health") return new Response(JSON.stringify({ version: "3.0.0" }));
@@ -2916,6 +3179,7 @@ test("fallback from ended mapping to live root supersedes identity for writes an
         if (path === "/sessions") return body.id === legacyID
           ? new Response(JSON.stringify({ code: "session_already_ended", session_id: legacyID }), { status: 409 })
           : new Response(JSON.stringify({ id: runtimeID, status: "created" }));
+        if (path === "/observations") return new Response(JSON.stringify({ id: 1, status: "saved" }));
         return new Response(JSON.stringify({ id: 1, status: "ended" }));
       };
       await withPluginSandbox("engram-pi-fallback-root-", async ({ sandbox }) => {
@@ -2961,12 +3225,14 @@ test("read-only legacy shutdown suppresses confirmed delivery but retries uncert
       let ends = 0;
       globalThis.fetch = async (url, init = {}) => {
         const path = new URL(url).pathname;
+        if (path === "/runtime-contract") return runtimeMetadataResponse(path);
         if (path === "/project/current") return new Response(JSON.stringify({ project: "pi" }));
         if (path === "/sessions") return new Response(JSON.stringify({ id: JSON.parse(init.body).id, status: "created" }));
         if (path.endsWith("/end")) {
           ends++;
           if (uncertain && ends === 1) throw new Error("end acknowledgement lost");
         }
+        if (path === "/observations") return new Response(JSON.stringify({ id: 1, status: "saved" }));
         return new Response(JSON.stringify({ status: "ended", id: 1 }));
       };
       await withPluginSandbox("engram-pi-readonly-shutdown-", async ({ sandbox }) => {
@@ -2993,6 +3259,7 @@ test("hosts without mapping persistence never request core resume", async () => 
   let children = 0;
   globalThis.fetch = async (url, init = {}) => {
     const path = new URL(url).pathname;
+    if (path === "/runtime-contract") return runtimeMetadataResponse(path);
     const body = init.body ? JSON.parse(init.body) : undefined;
     if (path === "/project/current") return new Response(JSON.stringify({ project: "pi" }));
     if (path === "/sessions") {
@@ -3004,7 +3271,7 @@ test("hosts without mapping persistence never request core resume", async () => 
       }
       return new Response(JSON.stringify({ id: body.id, status: "created" }));
     }
-    return new Response(JSON.stringify({ id: 1 }));
+    return new Response(JSON.stringify({ id: 1, status: "saved" }));
   };
   try {
     for (const missing of ["appendEntry", "getBranch"]) {
@@ -3055,6 +3322,7 @@ test("session registration trace is opt-in, metadata-only, and preserves resume 
       syncBuiltinESMExports();
       globalThis.fetch = async (url, init = {}) => {
         const path = new URL(url).pathname;
+        if (path === "/runtime-contract") return runtimeMetadataResponse(path);
         const body = init.body ? JSON.parse(init.body) : undefined;
         if (path === "/project/current") return new Response('{"project":"private-project"}');
         if (path === "/health") return new Response('{"version":"3.0.0","capabilities":{"root_session_resume":true}}');
@@ -3129,10 +3397,12 @@ test("session lifecycle trace is private, opt-in, and preserves shutdown behavio
       syncBuiltinESMExports();
       globalThis.fetch = async (url, init = {}) => {
         const path = new URL(url).pathname;
+        if (path === "/runtime-contract") return runtimeMetadataResponse(path);
         calls.push(path);
         if (path === "/project/current") return new Response('{"project":"pi"}');
         if (path === "/health") return new Response('{"version":"3.0.0"}');
         if (path === "/sessions") return new Response(JSON.stringify({ id: JSON.parse(init.body).id, status: "created" }));
+        if (path === "/observations") return new Response('{"id":1,"status":"saved"}');
         return new Response('{"id":1,"status":"ended"}');
       };
       await withPluginSandbox("engram-pi-lifecycle-trace-", async ({ sandbox }) => {
@@ -3241,11 +3511,12 @@ test("persisted legacy continuation renews without appendEntry", async () => {
   const calls = [];
   globalThis.fetch = async (url, init = {}) => {
     const path = new URL(url).pathname;
+    if (path === "/runtime-contract") return runtimeMetadataResponse(path);
     const body = init.body ? JSON.parse(init.body) : undefined;
     calls.push({ path, body });
     if (path === "/project/current") return new Response(JSON.stringify({ project: "pi" }));
     if (path === "/sessions") return new Response(JSON.stringify({ id: body.id, status: "created" }));
-    return new Response(JSON.stringify({ id: 1 }));
+    return new Response(JSON.stringify({ id: 1, status: "saved" }));
   };
   try {
     await withPluginSandbox("engram-pi-read-only-mapping-", async ({ sandbox }) => {
@@ -3276,6 +3547,7 @@ test("explicit end overlapping core resume awaits and ends the acknowledged cont
   const effectiveID = "explicit-overlap:resume:2";
   globalThis.fetch = async (url, init = {}) => {
     const path = new URL(url).pathname;
+    if (path === "/runtime-contract") return runtimeMetadataResponse(path);
     calls.push(path);
     if (path === "/project/current") return new Response(JSON.stringify({ project: "pi" }));
     if (path === "/sessions") { started.resolve(); await release.promise; return new Response(JSON.stringify({ id: effectiveID, status: "created" })); }
@@ -3317,11 +3589,13 @@ test("malformed persisted mapping never authorizes foreign writes or cleanup", a
   let foreignAck = true;
   globalThis.fetch = async (url, init = {}) => {
     const path = new URL(url).pathname;
+    if (path === "/runtime-contract") return runtimeMetadataResponse(path);
     const body = init.body ? JSON.parse(init.body) : undefined;
     calls.push({ path, body });
     if (path === "/health") return new Response(JSON.stringify({ version: "3.0.0" }));
     if (path === "/project/current") return new Response(JSON.stringify({ project: "pi" }));
     if (path === "/sessions") return new Response(JSON.stringify({ id: foreignAck ? "foreign" : body.id, status: "created" }));
+    if (path === "/observations") return new Response(JSON.stringify({ id: 1, status: "saved" }));
     return new Response(JSON.stringify({ id: 1, status: "ok" }));
   };
   try {
@@ -3360,6 +3634,7 @@ test("legacy UUID mapping is registered as-is until ended, then resumes the runt
   let ended = false;
   globalThis.fetch = async (url, init = {}) => {
     const path = new URL(url).pathname;
+    if (path === "/runtime-contract") return runtimeMetadataResponse(path);
     const body = init.body ? JSON.parse(init.body) : undefined;
     if (path === "/project/current") return new Response(JSON.stringify({ project: "pi" }));
     if (path === "/health") return new Response(JSON.stringify({ version: "3.0.0" }));
@@ -3398,6 +3673,7 @@ test("resume registration refuses invalid acknowledgements before persisting or 
   let acknowledgement;
   globalThis.fetch = async (url, init = {}) => {
     const path = new URL(url).pathname;
+    if (path === "/runtime-contract") return runtimeMetadataResponse(path);
     calls.push(path);
     if (path === "/health") return new Response(JSON.stringify({ version: "3.0.0" }));
     if (path === "/project/current") return new Response(JSON.stringify({ project: "pi" }));
@@ -3433,6 +3709,7 @@ test("lost core acknowledgement retries the root without guessing a continuation
   let writes = 0;
   globalThis.fetch = async (url, init = {}) => {
     const path = new URL(url).pathname;
+    if (path === "/runtime-contract") return runtimeMetadataResponse(path);
     if (path === "/health") return new Response(JSON.stringify({ version: "3.0.0" }));
     if (path === "/project/current") return new Response(JSON.stringify({ project: "pi" }));
     if (path === "/sessions") {
@@ -3471,6 +3748,7 @@ test("old server ended-session refusal explains compatibility without client gue
   const calls = [];
   globalThis.fetch = async (url, init = {}) => {
     const path = new URL(url).pathname;
+    if (path === "/runtime-contract") return runtimeMetadataResponse(path);
     calls.push(path);
     if (path === "/project/current") return new Response(JSON.stringify({ project: "resume-project" }));
     if (path === "/sessions") return new Response(JSON.stringify({ code: "session_already_ended" }), { status: 409 });
@@ -3505,6 +3783,7 @@ test("Pi session shutdown serializes end delivery and waits for registration", a
   const endGate = deferred();
   globalThis.fetch = async (url, init = {}) => {
     const path = new URL(url).pathname;
+    if (path === "/runtime-contract") return runtimeMetadataResponse(path);
     if (path === "/health") return new Response(JSON.stringify({ status: "ok" }));
     if (path === "/project/current") return new Response(JSON.stringify({ project: "pi" }));
     if (path === "/sessions") return new Response(JSON.stringify({ id: JSON.parse(init.body).id, status: "created" }));
@@ -3530,7 +3809,7 @@ test("Pi session shutdown serializes end delivery and waits for registration", a
       endGate.resolve();
       const [, explicitEndResult] = await Promise.all([firstShutdown, explicitEnd, secondShutdown]);
       assert.equal(explicitEndResult.isError, undefined, "an explicit end must join shutdown delivery");
-      assert.deepEqual(endCalls, [{ method: "POST", body: { summary: "" } }], "concurrent shutdown and explicit end must send one POST");
+      assert.deepEqual(endCalls, [{ method: "POST", body: { summary: "", project_provenance: { source: "unknown", directory: ctx.cwd } } }], "concurrent shutdown and explicit end must send one POST");
 
       await eventHandlers.get("session_start")({}, runtimeContext(undefined));
       await eventHandlers.get("session_shutdown")({}, runtimeContext(undefined));
@@ -3542,6 +3821,7 @@ test("Pi session shutdown serializes end delivery and waits for registration", a
     const raceEndCalls = [];
     globalThis.fetch = async (url, init = {}) => {
       const path = new URL(url).pathname;
+      if (path === "/runtime-contract") return runtimeMetadataResponse(path);
       if (path === "/health") return new Response(JSON.stringify({ status: "ok" }));
       if (path === "/project/current") return new Response(JSON.stringify({ project: "pi" }));
       if (path === "/sessions") {
@@ -3564,7 +3844,7 @@ test("Pi session shutdown serializes end delivery and waits for registration", a
       const shutdown = eventHandlers.get("session_shutdown")({}, ctx);
       registrationGate.resolve();
       await Promise.all([write, shutdown]);
-      assert.deepEqual(raceEndCalls, [{ method: "POST", body: { summary: "" } }], "shutdown must end a registration that was already in flight");
+      assert.deepEqual(raceEndCalls, [{ method: "POST", body: { summary: "", project_provenance: { source: "unknown", directory: ctx.cwd } } }], "shutdown must end a registration that was already in flight");
     });
 
     const uncertainRegistration = deferred();
@@ -3572,6 +3852,7 @@ test("Pi session shutdown serializes end delivery and waits for registration", a
     const uncertainEndCalls = [];
     globalThis.fetch = async (url, init = {}) => {
       const path = new URL(url).pathname;
+      if (path === "/runtime-contract") return runtimeMetadataResponse(path);
       if (path === "/health") return new Response(JSON.stringify({ status: "ok" }));
       if (path === "/project/current") return new Response(JSON.stringify({ project: "pi" }));
       if (path === "/sessions") {
@@ -3623,6 +3904,7 @@ test("Pi-native explicit end awaits a pending effective registration conflict be
   } });
   globalThis.fetch = async (url, init = {}) => {
     const path = new URL(url).pathname;
+    if (path === "/runtime-contract") return runtimeMetadataResponse(path);
     calls.push(path);
     if (path === "/project/current") return new Response(JSON.stringify({ project: "local-project" }));
     if (path === "/sessions") {
@@ -3668,6 +3950,7 @@ test("explicit end reconciles only an owned pending effective ID with matching a
   let owner = "local-project";
   globalThis.fetch = async (url) => {
     const path = new URL(url).pathname;
+    if (path === "/runtime-contract") return runtimeMetadataResponse(path);
     calls.push(path);
     if (path === "/project/current") return new Response(JSON.stringify({ project: "local-project" }));
     if (path === "/sessions") return new Response(JSON.stringify({ code: "session_already_ended", session_id: responseID }), { status: 409 });
@@ -3710,6 +3993,7 @@ test("shutdown closes a paused hook until the same runtime session starts again"
   const calls = [];
   globalThis.fetch = async (url, init = {}) => {
     const path = new URL(url).pathname;
+    if (path === "/runtime-contract") return runtimeMetadataResponse(path);
     calls.push({ method: init.method ?? "GET", path });
     if (path === "/project/current") {
       projectLookupStarted.resolve();
@@ -3750,6 +4034,7 @@ test("shutdown stops passive capture after registration", async () => {
       let shutdown;
       globalThis.fetch = async (url, init = {}) => {
         const path = new URL(url).pathname;
+        if (path === "/runtime-contract") return runtimeMetadataResponse(path);
         calls.push({ method: init.method ?? "GET", path });
         if (path === "/project/current") return new Response(JSON.stringify({ project: "pi" }));
         if (path === "/sessions") return new Response(JSON.stringify({ id: JSON.parse(init.body).id, status: "created" }));
@@ -3788,6 +4073,7 @@ test("shutdown stops passive capture after registration", async () => {
       const calls = [];
       globalThis.fetch = async (url, init = {}) => {
         const path = new URL(url).pathname;
+        if (path === "/runtime-contract") return runtimeMetadataResponse(path);
         calls.push({ method: init.method ?? "GET", path });
         if (path === "/project/current") return new Response(JSON.stringify({ project: "pi" }));
         if (path === "/sessions") return new Response(JSON.stringify({ error: "registration unavailable" }), { status: 503 });
@@ -3828,6 +4114,9 @@ test("shutdown stops passive capture after registration", async () => {
       const { eventHandlers } = await loadPluginHarness(sandbox);
       const runtimeSessionId = "  exact cached Pi identity  ";
       await eventHandlers.get("session_start")({}, runtimeContext(runtimeSessionId));
+      const initialTurn = await eventHandlers.get("before_agent_start")({ systemPrompt: "base prompt" }, runtimeContext(runtimeSessionId));
+      assert.match(initialTurn.systemPrompt, /^base prompt\n\n## Engram Persistent Memory — Protocol/);
+      assert.equal(initialTurn.message, undefined);
       await eventHandlers.get("session_compact")(
         { compactionEntry: { summary: "current shape" }, summary: "conflicting legacy shape" },
         { cwd: ROOT, sessionManager: { getSessionId: () => { throw new Error("stale context accessed"); } } },
@@ -3849,9 +4138,19 @@ test("shutdown stops passive capture after registration", async () => {
       assert.equal(new URL(`http://test${recovery.path}`).searchParams.get("session_id"), runtimeSessionId);
       assert.doesNotMatch(otherTurn.systemPrompt, /exact-session context/);
       assert.doesNotMatch(otherTurn.systemPrompt, /already saved/);
-      assert.match(nextTurn.systemPrompt, /already saved/);
-      assert.doesNotMatch(nextTurn.systemPrompt, /FIRST ACTION REQUIRED/);
-      assert.doesNotMatch(consumedTurn.systemPrompt, /already saved/);
+      assert.ok(nextTurn.message, "owner recovery must return a custom message, not a system-prompt notice");
+      assert.deepEqual(nextTurn.message, {
+        customType: "engram-compaction-recovery",
+        content: "exact-session context\n\nCompaction recovery summary was already saved to Engram (pi) by gentle-engram. No manual mem_session_summary call is needed for this compaction. Call mem_context if you need additional recent project memory.",
+        display: false,
+      });
+      for (const turn of [otherTurn, nextTurn, consumedTurn]) {
+        assert.equal(turn.systemPrompt, initialTurn.systemPrompt, "Memory Protocol prefix stays identical before, during and after recovery");
+      }
+      assert.equal(otherTurn.message, undefined, "foreign turn must not consume or receive the notice");
+      assert.equal(consumedTurn.message, undefined, "owner receives the notice only once");
+      assert.deepEqual(calls.filter((call) => call.method === "POST").map((call) => call.path), ["/sessions", "/observations"]);
+      assert.equal(calls.filter((call) => call.path.startsWith("/context/compaction")).length, 1);
     });
   } finally {
     globalThis.fetch = originalFetch;
@@ -3899,18 +4198,240 @@ test("structured system prompt options receive memory instructions and the one-s
       assert.match(empty.appendSystemPrompt, /^## Engram Persistent Memory — Protocol/, "empty append text gets no leading separator");
 
       await eventHandlers.get("session_compact")({ compactionEntry: { summary: "compacted summary" } }, runtimeContext(sessionId));
+      const foreignOptions = { appendSystemPrompt: "" };
+      const foreign = await beforeAgentStart({ systemPrompt: "base", systemPromptOptions: foreignOptions }, runtimeContext("foreign-append"));
+      assert.equal(foreign, undefined, "foreign structured turn receives no notice");
+      assert.equal(foreignOptions.appendSystemPrompt, empty.appendSystemPrompt);
       const recoveryOptions = { appendSystemPrompt: "" };
       const recovered = await beforeAgentStart({ systemPrompt: "base", systemPromptOptions: recoveryOptions }, runtimeContext(sessionId));
-      assert.equal(recovered, undefined);
-      assert.match(recoveryOptions.appendSystemPrompt, /## Engram Persistent Memory — Protocol[\s\S]*\n\n[\s\S]*already saved/);
-      assert.equal(recoveryOptions.appendSystemPrompt.split("already saved").length, 2, "recovery notice lands once");
+      assert.ok(recovered?.message, "structured options must return the recovery message without forcing a systemPrompt");
+      assert.deepEqual(recovered, {
+        message: {
+          customType: "engram-compaction-recovery",
+          content: "exact-session context\n\nCompaction recovery summary was already saved to Engram (pi) by gentle-engram. No manual mem_session_summary call is needed for this compaction. Call mem_context if you need additional recent project memory.",
+          display: false,
+        },
+      });
+      assert.equal(recoveryOptions.appendSystemPrompt, empty.appendSystemPrompt, "recovery leaves the Memory Protocol prefix unchanged");
 
       const consumedOptions = { appendSystemPrompt: "" };
       const consumed = await beforeAgentStart({ systemPrompt: "base", systemPromptOptions: consumedOptions }, runtimeContext(sessionId));
       assert.equal(consumed, undefined);
       assert.doesNotMatch(consumedOptions.appendSystemPrompt, /already saved/, "recovery notice is consumed");
       assert.match(consumedOptions.appendSystemPrompt, /## Engram Persistent Memory — Protocol/);
+      assert.equal(consumedOptions.appendSystemPrompt, empty.appendSystemPrompt, "next turn retains the same stable prefix");
+      assert.deepEqual(calls.filter((call) => call.method === "POST").map((call) => call.path), ["/sessions", "/prompts", "/sessions", "/observations"]);
+      const archive = calls.find((call) => call.path === "/observations");
+      assert.equal(archive.body.session_id, sessionId);
+      assert.equal(archive.body.content, "compacted summary");
+      const recoveryCalls = calls.filter((call) => call.path.startsWith("/context/compaction"));
+      assert.equal(recoveryCalls.length, 1);
+      assert.equal(new URL(`http://test${recoveryCalls[0].path}`).searchParams.get("session_id"), sessionId);
     });
+  } finally {
+    globalThis.fetch = originalFetch;
+    if (originalUrl === undefined) delete process.env.ENGRAM_URL;
+    else process.env.ENGRAM_URL = originalUrl;
+  }
+});
+
+// #2347: a session whose active tools hold no mem_* tool cannot follow the protocol, so it is not sent.
+test("memory protocol follows the host's selected tools", async () => {
+  const originalFetch = globalThis.fetch;
+  const originalUrl = process.env.ENGRAM_URL;
+  process.env.ENGRAM_URL = "http://127.0.0.1:17437";
+  const { calls, fetchStub } = recordingFetch([
+    { method: "GET", path: "/project/current", body: { project: "pi" } },
+    { method: "POST", path: "/sessions", body: { status: "created" } },
+    { method: "POST", path: "/prompts", status: 201, body: { id: 1 } },
+  ]);
+  globalThis.fetch = fetchStub;
+  const protocol = "## Engram Persistent Memory — Protocol";
+
+  try {
+    await withPluginSandbox("engram-pi-selected-", async ({ sandbox }) => {
+      const { eventHandlers } = await loadPluginHarness(sandbox);
+      const beforeAgentStart = eventHandlers.get("before_agent_start");
+      const sessionId = "selected-tools-owner";
+      await eventHandlers.get("session_start")({}, runtimeContext(sessionId));
+
+      const withoutMemory = { appendSystemPrompt: "existing", selectedTools: ["read", "grep", "bash"] };
+      const skipped = await beforeAgentStart(
+        { systemPrompt: "base", systemPromptOptions: withoutMemory, prompt: "a sufficiently long captured prompt" },
+        runtimeContext(sessionId),
+      );
+      assert.equal(skipped, undefined, "no forced systemPrompt fallback without memory tools");
+      assert.equal(withoutMemory.appendSystemPrompt, "existing", "protocol is not appended without memory tools");
+      assert.deepEqual(withoutMemory.selectedTools, ["read", "grep", "bash"], "selected tools are left untouched");
+      assert.ok(calls.some((call) => call.method === "POST" && call.path === "/prompts"), "capture policy is unchanged");
+
+      const emptySelection = { appendSystemPrompt: "", selectedTools: [] };
+      assert.equal(await beforeAgentStart({ systemPrompt: "base", systemPromptOptions: emptySelection }, runtimeContext(sessionId)), undefined);
+      assert.equal(emptySelection.appendSystemPrompt, "", "an empty selection receives no protocol");
+
+      const withMemory = { appendSystemPrompt: "existing", selectedTools: ["read", "mem_save"] };
+      assert.equal(await beforeAgentStart({ systemPrompt: "base", systemPromptOptions: withMemory }, runtimeContext(sessionId)), undefined);
+      assert.match(withMemory.appendSystemPrompt, new RegExp(`^existing\n\n${protocol}`));
+
+      const hostWithoutSelection = { appendSystemPrompt: "existing" };
+      assert.equal(await beforeAgentStart({ systemPrompt: "base", systemPromptOptions: hostWithoutSelection }, runtimeContext(sessionId)), undefined);
+      assert.equal(hostWithoutSelection.appendSystemPrompt, withMemory.appendSystemPrompt, "absent selectedTools keeps today's protocol");
+
+      const legacy = await beforeAgentStart({ systemPrompt: "base" }, runtimeContext(sessionId));
+      assert.match(legacy.systemPrompt, new RegExp(`^base\n\n${protocol}`), "hosts without structured options keep the forced fallback");
+    });
+  } finally {
+    globalThis.fetch = originalFetch;
+    if (originalUrl === undefined) delete process.env.ENGRAM_URL;
+    else process.env.ENGRAM_URL = originalUrl;
+  }
+});
+
+// C2: ENGRAM_DEFER_MEMORY=1 defers only the injected protocol text; the mem_* tools stay registered.
+test("ENGRAM_DEFER_MEMORY=1 defers the injected protocol while keeping the mem_* tools", async () => {
+  const originalFetch = globalThis.fetch;
+  const originalUrl = process.env.ENGRAM_URL;
+  const originalDefer = process.env.ENGRAM_DEFER_MEMORY;
+  process.env.ENGRAM_URL = "http://127.0.0.1:17437";
+  process.env.ENGRAM_DEFER_MEMORY = "1";
+  const { fetchStub } = recordingFetch([
+    { method: "GET", path: "/project/current", body: { project: "pi" } },
+    { method: "POST", path: "/sessions", body: { status: "created" } },
+    { method: "POST", path: "/prompts", status: 201, body: { id: 1 } },
+  ]);
+  globalThis.fetch = fetchStub;
+
+  try {
+    await withPluginSandbox("engram-pi-defer-", async ({ sandbox }) => {
+      const { eventHandlers, registeredTools } = await loadPluginHarness(sandbox);
+      assert.ok(registeredTools.has("mem_save"), "mem_* tools stay registered when injection is deferred");
+      assert.ok(registeredTools.has("mem_search"), "mem_* tools stay registered when injection is deferred");
+      const beforeAgentStart = eventHandlers.get("before_agent_start");
+      const sessionId = "defer-owner";
+      await eventHandlers.get("session_start")({}, runtimeContext(sessionId));
+
+      const legacy = await beforeAgentStart({ systemPrompt: "base" }, runtimeContext(sessionId));
+      assert.equal(legacy.systemPrompt, "base", "legacy fallback must not inject the protocol when deferred");
+      assert.doesNotMatch(legacy.systemPrompt, /## Engram Persistent Memory — Protocol/);
+
+      const options = { appendSystemPrompt: "existing", selectedTools: ["read", "mem_save"] };
+      const structured = await beforeAgentStart(
+        { systemPrompt: "base", systemPromptOptions: options, prompt: "a sufficiently long captured prompt" },
+        runtimeContext(sessionId),
+      );
+      assert.equal(structured, undefined, "no forced systemPrompt replacement in structured mode");
+      assert.equal(options.appendSystemPrompt, "existing", "structured options must not receive the protocol when deferred");
+    });
+  } finally {
+    globalThis.fetch = originalFetch;
+    if (originalUrl === undefined) delete process.env.ENGRAM_URL;
+    else process.env.ENGRAM_URL = originalUrl;
+    if (originalDefer === undefined) delete process.env.ENGRAM_DEFER_MEMORY;
+    else process.env.ENGRAM_DEFER_MEMORY = originalDefer;
+  }
+});
+
+// C2: any value other than literal "1" (including absent) keeps today's injection.
+test("a non-\"1\" ENGRAM_DEFER_MEMORY value keeps the injected protocol", async () => {
+  const originalFetch = globalThis.fetch;
+  const originalUrl = process.env.ENGRAM_URL;
+  const originalDefer = process.env.ENGRAM_DEFER_MEMORY;
+  process.env.ENGRAM_URL = "http://127.0.0.1:17437";
+  process.env.ENGRAM_DEFER_MEMORY = "0";
+  const { fetchStub } = recordingFetch([
+    { method: "GET", path: "/project/current", body: { project: "pi" } },
+    { method: "POST", path: "/sessions", body: { status: "created" } },
+    { method: "POST", path: "/prompts", status: 201, body: { id: 1 } },
+  ]);
+  globalThis.fetch = fetchStub;
+
+  try {
+    await withPluginSandbox("engram-pi-defer-off-", async ({ sandbox }) => {
+      const { eventHandlers } = await loadPluginHarness(sandbox);
+      const beforeAgentStart = eventHandlers.get("before_agent_start");
+      const sessionId = "defer-off-owner";
+      await eventHandlers.get("session_start")({}, runtimeContext(sessionId));
+
+      const legacy = await beforeAgentStart({ systemPrompt: "base" }, runtimeContext(sessionId));
+      assert.match(legacy.systemPrompt, /^base\n\n## Engram Persistent Memory — Protocol/);
+
+      const options = { appendSystemPrompt: "existing", selectedTools: ["read", "mem_save"] };
+      await beforeAgentStart({ systemPrompt: "base", systemPromptOptions: options }, runtimeContext(sessionId));
+      assert.match(options.appendSystemPrompt, /^existing\n\n## Engram Persistent Memory — Protocol/);
+    });
+  } finally {
+    globalThis.fetch = originalFetch;
+    if (originalUrl === undefined) delete process.env.ENGRAM_URL;
+    else process.env.ENGRAM_URL = originalUrl;
+    if (originalDefer === undefined) delete process.env.ENGRAM_DEFER_MEMORY;
+    else process.env.ENGRAM_DEFER_MEMORY = originalDefer;
+  }
+});
+
+// #2347: tools the injected protocols never name leave the per-turn declarations.
+test("memory tools the protocol never names are registered deferred", async () => {
+  const deferredTools = [
+    "mem_search_prompts", "mem_consolidate", "mem_session_finalize", "mem_session_start",
+    "mem_judge_many", "mem_compare", "mem_list_projects", "mem_pin", "mem_unpin",
+  ];
+  const directTools = [
+    "mem_search", "mem_save", "mem_update", "mem_suggest_topic_key", "mem_save_prompt",
+    "mem_session_summary", "mem_context", "mem_get_observation", "mem_session_end",
+    "mem_current_project", "mem_doctor", "mem_capture_passive", "mem_review", "mem_judge",
+  ];
+  await withPluginSandbox("engram-pi-exposure-", async ({ sandbox }) => {
+    const { registeredTools } = await loadPluginHarness(sandbox);
+    assert.deepEqual([...registeredTools.keys()].sort(), [...deferredTools, ...directTools].sort(), "inventory is unchanged");
+    for (const name of deferredTools) assert.equal(registeredTools.get(name).exposure, "deferred", name);
+    for (const name of directTools) assert.equal(registeredTools.get(name).exposure ?? "direct", "direct", name);
+  });
+});
+
+// #2347: deferred tools are reachable only through codemode or tool_search, so a session without
+// either gets them back as direct tools, exactly as before deferral.
+test("deferred memory tools stay reachable on hosts without codemode or tool_search", async () => {
+  const deferredTools = [
+    "mem_search_prompts", "mem_consolidate", "mem_session_finalize", "mem_session_start",
+    "mem_judge_many", "mem_compare", "mem_list_projects", "mem_pin", "mem_unpin",
+  ];
+  const originalFetch = globalThis.fetch;
+  const originalUrl = process.env.ENGRAM_URL;
+  process.env.ENGRAM_URL = "http://127.0.0.1:17437";
+  globalThis.fetch = recordingFetch([{ method: "GET", path: "/project/current", body: { project: "pi" } }]).fetchStub;
+  const scenario = async (name, event, check) => {
+    await withPluginSandbox("engram-pi-reach-", async ({ sandbox }) => {
+      const registrations = [];
+      const eventHandlers = new Map();
+      (await importPluginFromSandbox(sandbox))({
+        registerTool(tool) { registrations.push(tool); },
+        on(event, handler) { eventHandlers.set(event, handler); },
+      });
+      const initial = registrations.length;
+      await eventHandlers.get("before_agent_start")({ systemPrompt: "base", ...event }, runtimeContext(`reach-${name}`));
+      await eventHandlers.get("before_agent_start")({ systemPrompt: "base", ...event }, runtimeContext(`reach-${name}`));
+      const latest = new Map(registrations.map((tool) => [tool.name, tool]));
+      assert.equal(latest.size, 23, `${name}: inventory is unchanged`);
+      check(registrations.slice(initial), latest);
+    });
+  };
+  const stayDeferred = (name) => (later, latest) => {
+    assert.deepEqual(later, [], `${name}: no re-registration`);
+    for (const tool of deferredTools) assert.equal(latest.get(tool).exposure, "deferred", `${name}: ${tool}`);
+  };
+  const becomeDirect = (name) => (later, latest) => {
+    assert.deepEqual(later.map((tool) => tool.name).sort(), [...deferredTools].sort(), `${name}: each deferred tool is re-registered once`);
+    for (const tool of deferredTools) {
+      assert.equal(latest.get(tool).exposure ?? "direct", "direct", `${name}: ${tool}`);
+      assert.ok(latest.get(tool).parameters && latest.get(tool).execute, `${name}: ${tool} keeps its schema and executor`);
+    }
+  };
+  try {
+    await scenario("codemode", { systemPromptOptions: { selectedTools: ["read", "codemode", "mem_save"] } }, stayDeferred("codemode"));
+    await scenario("tool_search", { systemPromptOptions: { selectedTools: ["read", "tool_search", "mem_save"] } }, stayDeferred("tool_search"));
+    await scenario("no-memory", { systemPromptOptions: { selectedTools: ["read", "bash"] } }, stayDeferred("no-memory"));
+    await scenario("neither", { systemPromptOptions: { selectedTools: ["read", "bash", "mem_save"] } }, becomeDirect("neither"));
+    await scenario("no-selection", { systemPromptOptions: {} }, becomeDirect("no-selection"));
+    await scenario("legacy", {}, becomeDirect("legacy"));
   } finally {
     globalThis.fetch = originalFetch;
     if (originalUrl === undefined) delete process.env.ENGRAM_URL;
@@ -3961,6 +4482,7 @@ test("compaction timeout does not repeat its archive and queues verification gui
   const calls = [];
   globalThis.fetch = async (url, init = {}) => {
     const request = new URL(url);
+    if (request.pathname === "/runtime-contract") return runtimeMetadataResponse(request.pathname);
     calls.push({ method: init.method ?? "GET", path: request.pathname + request.search });
     if (request.pathname === "/project/current") return new Response(JSON.stringify({ project: "pi" }));
     if (request.pathname === "/sessions") return new Response(JSON.stringify({ id: JSON.parse(init.body).id, status: "created" }));
@@ -3982,9 +4504,10 @@ test("compaction timeout does not repeat its archive and queues verification gui
       const nextTurn = await eventHandlers.get("before_agent_start")({ systemPrompt: "base prompt" }, ctx);
 
       assert.equal(calls.filter((call) => call.method === "POST" && call.path === "/observations").length, 1);
-      assert.match(nextTurn.systemPrompt, /could not confirm/);
-      assert.match(nextTurn.systemPrompt, /verify/i);
-      assert.match(nextTurn.systemPrompt, /Do NOT retry/);
+      assert.ok(nextTurn.message, "unknown archive outcome must return a recovery message");
+      assert.match(nextTurn.message.content, /could not confirm/);
+      assert.match(nextTurn.message.content, /verify/i);
+      assert.match(nextTurn.message.content, /Do NOT retry/);
     });
   } finally {
     globalThis.fetch = originalFetch;
@@ -4001,6 +4524,7 @@ test("ambiguous runtime identity history permanently blocks compaction writes", 
   const registrationGate = deferred();
   globalThis.fetch = async (url, init = {}) => {
     const request = new URL(url);
+    if (request.pathname === "/runtime-contract") return runtimeMetadataResponse(request.pathname);
     calls.push({ method: init.method ?? "GET", path: request.pathname + request.search });
     if (request.pathname === "/project/current") return new Response(JSON.stringify({ project: "pi" }));
     if (request.pathname === "/sessions") {
@@ -4028,7 +4552,8 @@ test("ambiguous runtime identity history permanently blocks compaction writes", 
       await eventHandlers.get("session_start")({}, a);
       await eventHandlers.get("session_compact")({ summary: "repeated" });
       const nextTurn = await eventHandlers.get("before_agent_start")({ systemPrompt: "base prompt" }, a);
-      assert.match(nextTurn.systemPrompt, /did not archive/);
+      assert.ok(nextTurn.message, "unsafe identity must return verification guidance");
+      assert.match(nextTurn.message.content, /did not archive/);
       assert.equal(calls.filter((call) => call.method === "POST" && call.path === "/sessions").length, 1);
       assert.equal(calls.filter((call) => call.path.startsWith("/observations")).length, 0);
       assert.equal(calls.filter((call) => call.path.startsWith("/context/compaction")).length, 0);
@@ -4040,7 +4565,8 @@ test("ambiguous runtime identity history permanently blocks compaction writes", 
       await eventHandlers.get("before_agent_start")({ systemPrompt: "base prompt" }, runtimeContext(invalidIdentity));
       await eventHandlers.get("session_compact")({ summary: "unavailable identity" });
       const nextTurn = await eventHandlers.get("before_agent_start")({ systemPrompt: "base prompt" }, a);
-      assert.match(nextTurn.systemPrompt, /did not archive/);
+      assert.ok(nextTurn.message, "missing identity must return verification guidance");
+      assert.match(nextTurn.message.content, /did not archive/);
       assert.equal(calls.filter((call) => call.path.startsWith("/observations")).length, 0);
       assert.equal(calls.filter((call) => call.path.startsWith("/context/compaction")).length, 0);
     });
@@ -4067,8 +4593,9 @@ test("pending compaction recovery is injected even when startup remains unavaila
       await eventHandlers.get("session_compact")({ compactionEntry: { summary: "summary" } }, ctx);
       const nextTurn = await eventHandlers.get("before_agent_start")({ systemPrompt: "base prompt" }, ctx);
 
-      assert.match(nextTurn.systemPrompt, /did not archive/);
-      assert.match(nextTurn.systemPrompt, /verify/i);
+      assert.ok(nextTurn.message, "unavailable startup must still return recovery guidance");
+      assert.match(nextTurn.message.content, /did not archive/);
+      assert.match(nextTurn.message.content, /verify/i);
     });
   } finally {
     globalThis.fetch = originalFetch;
@@ -4099,6 +4626,36 @@ test("registered Pi-native mem_list_projects enumerates every known project with
       const listing = calls.find((call) => call.method === "GET" && call.path.startsWith("/projects"));
       assert.ok(listing, "mem_list_projects must call GET /projects");
       assert.equal(new URL(`http://test${listing.path}`).search, "");
+      assert.ok(JSON.stringify(result).includes("engram"));
+    });
+  } finally {
+    globalThis.fetch = originalFetch;
+    if (originalUrl === undefined) delete process.env.ENGRAM_URL;
+    else process.env.ENGRAM_URL = originalUrl;
+  }
+});
+
+test("registered Pi-native mem_list_projects forwards the optional org filter to GET /projects", async () => {
+  const originalFetch = globalThis.fetch;
+  const originalUrl = process.env.ENGRAM_URL;
+  process.env.ENGRAM_URL = "http://127.0.0.1:17437";
+  const { calls, fetchStub } = recordingFetch([
+    { method: "GET", path: "/health", body: { status: "ok" } },
+    { method: "GET", path: "/projects", body: { projects: [{ name: "engram", observation_count: 3 }], count: 1 } },
+  ]);
+  globalThis.fetch = fetchStub;
+
+  try {
+    await withPluginSandbox("engram-pi-contract-", async ({ sandbox }) => {
+      const { registeredTools } = await loadPluginHarness(sandbox);
+      const ctx = runtimeContext("list-projects-org-session");
+
+      const result = await registeredTools.get("mem_list_projects").execute("list-projects-org", { org: "acme corp" }, undefined, undefined, ctx);
+
+      const listing = calls.find((call) => call.method === "GET" && call.path.startsWith("/projects"));
+      assert.ok(listing, "mem_list_projects must call GET /projects");
+      const query = new URL(`http://test${listing.path}`).searchParams;
+      assert.deepEqual([...query.entries()], [["org", "acme corp"]]);
       assert.ok(JSON.stringify(result).includes("engram"));
     });
   } finally {
@@ -4146,6 +4703,7 @@ test("automatic prompt capture redacts a private block that straddles the trunca
   process.env.ENGRAM_URL = "http://127.0.0.1:17437";
   globalThis.fetch = async (url, init = {}) => {
     const path = new URL(url).pathname;
+    if (path === "/runtime-contract") return runtimeMetadataResponse(path);
     const body = init.body ? JSON.parse(init.body) : undefined;
     calls.push({ method: init.method ?? "GET", path, body });
     if (path === "/health") return new Response(JSON.stringify({ status: "ok" }));
@@ -4168,6 +4726,43 @@ test("automatic prompt capture redacts a private block that straddles the trunca
     assert.equal(prompts.length, 1, "the prompt must still be captured");
     assert.equal(JSON.stringify(prompts[0].body).includes("PIN=42"), false, "private content must never reach the wire");
     assert.match(prompts[0].body.content, /\[REDACTED\]/);
+  } finally {
+    globalThis.fetch = originalFetch;
+    if (originalUrl === undefined) delete process.env.ENGRAM_URL;
+    else process.env.ENGRAM_URL = originalUrl;
+  }
+});
+
+// #2347: the one-way switch belongs to one plugin instance (one Pi session runtime), not to the process.
+test("a new plugin instance starts with deferred memory tools after another instance exposed them", async () => {
+  const deferredTools = [
+    "mem_search_prompts", "mem_consolidate", "mem_session_finalize", "mem_session_start",
+    "mem_judge_many", "mem_compare", "mem_list_projects", "mem_pin", "mem_unpin",
+  ];
+  const originalFetch = globalThis.fetch;
+  const originalUrl = process.env.ENGRAM_URL;
+  process.env.ENGRAM_URL = "http://127.0.0.1:17437";
+  globalThis.fetch = recordingFetch([{ method: "GET", path: "/project/current", body: { project: "pi" } }]).fetchStub;
+  try {
+    await withPluginSandbox("engram-pi-instance-", async ({ sandbox }) => {
+      const factory = await importPluginFromSandbox(sandbox);
+      const load = () => {
+        const registrations = [];
+        const handlers = new Map();
+        factory({ registerTool(tool) { registrations.push(tool); }, on(event, handler) { handlers.set(event, handler); } });
+        return { registrations, handlers };
+      };
+      const first = load();
+      await first.handlers.get("before_agent_start")({ systemPrompt: "base", systemPromptOptions: { selectedTools: ["read", "mem_save"] } }, runtimeContext("instance-one"));
+      assert.equal(first.registrations.length, 23 + deferredTools.length, "first instance re-registers the deferred tools");
+      const second = load();
+      assert.equal(second.registrations.length, 23, "second instance registers the inventory once");
+      for (const name of deferredTools) assert.equal(second.registrations.find((tool) => tool.name === name).exposure, "deferred", name);
+      await second.handlers.get("before_agent_start")({ systemPrompt: "base", systemPromptOptions: { selectedTools: ["read", "mem_save"] } }, runtimeContext("instance-two"));
+      assert.equal(second.registrations.length, 23 + deferredTools.length, "second instance exposes its own deferred tools; the first instance's switch does not leak");
+      const latest = new Map(second.registrations.map((tool) => [tool.name, tool]));
+      for (const name of deferredTools) assert.equal(latest.get(name).exposure ?? "direct", "direct", name);
+    });
   } finally {
     globalThis.fetch = originalFetch;
     if (originalUrl === undefined) delete process.env.ENGRAM_URL;

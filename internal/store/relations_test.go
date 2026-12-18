@@ -121,6 +121,63 @@ func TestFindCandidates_HappyPath(t *testing.T) {
 	}
 }
 
+func TestFindCandidatesValidatesStoredTitleLength(t *testing.T) {
+	s := setupRelationsStore(t)
+	_, _ = addTestObs(t, s, "candidate title", "decision", "testproject", "project")
+
+	atLimitID, _ := addTestObs(t, s, strings.Repeat("é", 32_768), "decision", "testproject", "project")
+	if _, err := s.FindCandidates(atLimitID, CandidateOptions{
+		Project:    "testproject",
+		Scope:      "project",
+		Query:      "candidate",
+		SkipInsert: true,
+	}); err != nil {
+		t.Fatalf("FindCandidates with a 65536-byte stored title: %v", err)
+	}
+
+	title := strings.Repeat("a", 65_537)
+	savedID, _ := addTestObs(t, s, title, "decision", "testproject", "project")
+	_, err := s.FindCandidates(savedID, CandidateOptions{
+		Project:    "testproject",
+		Scope:      "project",
+		SkipInsert: true,
+	})
+	if err == nil {
+		t.Fatal("FindCandidates with a 65537-byte stored title returned nil error")
+	}
+	if !errors.Is(err, ErrFTSQueryTooLarge) {
+		t.Fatalf("FindCandidates error = %v, want ErrFTSQueryTooLarge", err)
+	}
+	if got, want := err.Error(), "fts query too large: got 65537 bytes; maximum is 65536 bytes; shorten the query and retry"; got != want {
+		t.Fatalf("FindCandidates error = %q, want %q", got, want)
+	}
+}
+
+func TestFindCandidatesUsesEffectiveQueryForLengthValidation(t *testing.T) {
+	s := setupRelationsStore(t)
+	_, _ = addTestObs(t, s, "candidate title", "decision", "testproject", "project")
+
+	oversizedTitleID, _ := addTestObs(t, s, strings.Repeat("a", 65_537), "decision", "testproject", "project")
+	if _, err := s.FindCandidates(oversizedTitleID, CandidateOptions{
+		Project:    "testproject",
+		Scope:      "project",
+		Query:      "candidate",
+		SkipInsert: true,
+	}); err != nil {
+		t.Fatalf("FindCandidates with valid override query: %v", err)
+	}
+
+	_, err := s.FindCandidates(oversizedTitleID, CandidateOptions{
+		Project:    "testproject",
+		Scope:      "project",
+		Query:      strings.Repeat("b", 65_537),
+		SkipInsert: true,
+	})
+	if !errors.Is(err, ErrFTSQueryTooLarge) {
+		t.Fatalf("FindCandidates error = %v, want ErrFTSQueryTooLarge", err)
+	}
+}
+
 func TestFindCandidates_EscapesInteriorQuotes(t *testing.T) {
 	s := setupRelationsStore(t)
 	_, _ = addTestObs(t, s, `hello"world candidate`, "decision", "testproject", "project")
@@ -615,6 +672,60 @@ func TestJudgeRelation_OptionalFieldsNullWhenOmitted(t *testing.T) {
 	}
 	if judged.Evidence != nil {
 		t.Errorf("expected evidence=nil when not provided; got %v", judged.Evidence)
+	}
+}
+
+func TestJudgeRelation_PrivateExplanations(t *testing.T) {
+	for _, tc := range []struct{ name, input, want string }{
+		{"empty", "", ""},
+		{"public", "Public explanation", "Public explanation"},
+		{"private only", "<private>secret</private>", "[REDACTED]"},
+		{"mixed multiline", "Public <PRIVATE>secret\nvalue</PRIVATE> and <private>other</private> text", "Public [REDACTED] and [REDACTED] text"},
+		{"json evidence", `{"detail":"<private>secret</private>"}`, `{"detail":"[REDACTED]"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := setupEnrolledStore(t)
+			_, source := addEnrolledObs(t, s, "Source decision")
+			_, target := addEnrolledObs(t, s, "Target decision")
+			id := newSyncID("rel")
+			if _, err := s.SaveRelation(SaveRelationParams{SyncID: id, SourceID: source, TargetID: target}); err != nil {
+				t.Fatal(err)
+			}
+			input := tc.input
+			result, err := s.JudgeRelation(JudgeRelationParams{
+				JudgmentID: id, Relation: RelationRelated, Reason: &input, Evidence: &input,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			check := func(label string, got *string) {
+				t.Helper()
+				if got == nil || *got != tc.want {
+					t.Errorf("%s: expected %q, got %v", label, tc.want, got)
+				}
+			}
+			check("response reason", result.Reason)
+			check("response evidence", result.Evidence)
+			var reason, evidence *string
+			if err := s.db.QueryRow(`SELECT reason, evidence FROM memory_relations WHERE sync_id = ?`, id).Scan(&reason, &evidence); err != nil {
+				t.Fatal(err)
+			}
+			check("stored reason", reason)
+			check("stored evidence", evidence)
+			var payload string
+			if err := s.db.QueryRow(`SELECT payload FROM sync_mutations WHERE entity = ? AND entity_key = ? ORDER BY seq DESC LIMIT 1`, SyncEntityRelation, id).Scan(&payload); err != nil {
+				t.Fatal(err)
+			}
+			var mutation syncRelationPayload
+			if err := decodeSyncPayload([]byte(payload), &mutation); err != nil {
+				t.Fatal(err)
+			}
+			check("sync reason", mutation.Reason)
+			check("sync evidence", mutation.Evidence)
+			if input != tc.input {
+				t.Error("JudgeRelation mutated caller-owned explanation")
+			}
+		})
 	}
 }
 
@@ -1854,79 +1965,63 @@ func TestFindCandidates_SkipInsert_True(t *testing.T) {
 	_ = candidates // presence check only; count depends on FTS scoring
 }
 
-func TestFindCandidates_ExecErrorSkipsCandidate(t *testing.T) {
-	s := setupRelationsStore(t)
-	_, _ = addTestObs(t, s, "JWT auth token session management", "decision", "testproject", "project")
-	savedID, _ := addTestObs(t, s, "Session-based auth token handling", "decision", "testproject", "project")
-
-	originalExecHook := s.hooks.exec
-	t.Cleanup(func() { s.hooks.exec = originalExecHook })
-	hookCalled := false
-	s.hooks.exec = func(db execer, query string, args ...any) (sql.Result, error) {
-		hookCalled = true
-		return nil, errors.New("conditional insert failed")
-	}
-
-	candidates, err := s.FindCandidates(savedID, CandidateOptions{
-		Project:   "testproject",
-		Scope:     "project",
-		Limit:     3,
-		BM25Floor: ptrFloat64(-10.0),
-	})
-	if err != nil {
-		t.Fatalf("FindCandidates: %v", err)
-	}
-	if !hookCalled {
-		t.Fatal("expected conditional insert to use exec hook")
-	}
-	if len(candidates) != 0 {
-		t.Fatalf("candidates = %v, want none after exec error", candidates)
-	}
-
-	var relationCount int
-	if err := s.db.QueryRow(`SELECT count(*) FROM memory_relations`).Scan(&relationCount); err != nil {
-		t.Fatalf("count relations: %v", err)
-	}
-	if relationCount != 0 {
-		t.Fatalf("pending relations = %d, want 0", relationCount)
-	}
-}
-
-func TestFindCandidates_RowsAffectedErrorSkipsCandidate(t *testing.T) {
-	s := setupRelationsStore(t)
-	_, _ = addTestObs(t, s, "JWT auth token session management", "decision", "testproject", "project")
-	savedID, _ := addTestObs(t, s, "Session-based auth token handling", "decision", "testproject", "project")
-
-	originalExecHook := s.hooks.exec
-	t.Cleanup(func() { s.hooks.exec = originalExecHook })
-	hookCalled := false
-	s.hooks.exec = func(db execer, query string, args ...any) (sql.Result, error) {
-		hookCalled = true
-		return rowsAffectedErrorResult{err: errors.New("rows affected failed")}, nil
-	}
-
-	candidates, err := s.FindCandidates(savedID, CandidateOptions{
-		Project:   "testproject",
-		Scope:     "project",
-		Limit:     3,
-		BM25Floor: ptrFloat64(-10.0),
-	})
-	if err != nil {
-		t.Fatalf("FindCandidates: %v", err)
-	}
-	if !hookCalled {
-		t.Fatal("expected conditional insert to use exec hook")
-	}
-	if len(candidates) != 0 {
-		t.Fatalf("candidates = %v, want none after RowsAffected error", candidates)
-	}
-
-	var relationCount int
-	if err := s.db.QueryRow(`SELECT count(*) FROM memory_relations`).Scan(&relationCount); err != nil {
-		t.Fatalf("count relations: %v", err)
-	}
-	if relationCount != 0 {
-		t.Fatalf("pending relations = %d, want 0", relationCount)
+func TestFindCandidates_PersistenceFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name                          string
+		failAt                        int
+		rowsError                     bool
+		wantCandidates, wantRelations int
+	}{
+		{"all inserts", 0, false, 0, 0},
+		{"insert", 1, false, 1, 1},
+		{"rows affected after insert", 1, true, 1, 2},
+		{"partial insert", 2, false, 1, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := setupRelationsStore(t)
+			addTestObs(t, s, "JWT auth token session management", "decision", "testproject", "project")
+			addTestObs(t, s, "JWT auth token session policy", "decision", "testproject", "project")
+			savedID, savedSyncID := addTestObs(t, s, "JWT auth token session handling", "decision", "testproject", "project")
+			opts := CandidateOptions{Project: "testproject", Scope: "project", Limit: 3, SkipInsert: true}
+			before, err := s.FindCandidates(savedID, opts)
+			if err != nil || len(before) != 2 {
+				t.Fatalf("fixture candidates = %v, err = %v", before, err)
+			}
+			injected := errors.New("injected pending relation failure")
+			calls := 0
+			s.hooks.exec = func(db execer, query string, args ...any) (sql.Result, error) {
+				calls++
+				if (tc.failAt == 0 || calls == tc.failAt) && !tc.rowsError {
+					return nil, injected
+				}
+				result, err := db.Exec(query, args...)
+				if err == nil && calls == tc.failAt && tc.rowsError {
+					return rowsAffectedErrorResult{err: injected}, nil
+				}
+				return result, err
+			}
+			opts.SkipInsert = false
+			candidates, err := s.FindCandidates(savedID, opts)
+			if !errors.Is(err, injected) {
+				t.Errorf("error = %v, want wrapped injected error", err)
+			}
+			if len(candidates) != tc.wantCandidates || calls != 2 {
+				t.Errorf("confirmed candidates = %d, insert attempts = %d", len(candidates), calls)
+			}
+			for _, c := range candidates {
+				if c.JudgmentID == "" {
+					t.Error("confirmed candidate missing judgment ID")
+				}
+			}
+			obs, err := s.GetObservation(savedID)
+			if err != nil || obs.SyncID != savedSyncID {
+				t.Fatalf("saved observation lost: %v, %v", obs, err)
+			}
+			count, err := s.CountRelations(ListRelationsOptions{Status: JudgmentStatusPending})
+			if err != nil || count != tc.wantRelations {
+				t.Fatalf("pending relations = %d, err = %v, want %d", count, err, tc.wantRelations)
+			}
+		})
 	}
 }
 

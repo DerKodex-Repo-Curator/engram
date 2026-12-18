@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { runtimeMetadataResponse } from "./support/runtime-contract-fixture.mjs";
 import { createHash } from "node:crypto";
 const digest = (prompt) => createHash("sha256").update(prompt.trim(), "utf8").digest("hex");
 import { test } from "node:test";
@@ -26,6 +27,9 @@ function bus() {
 async function fixture(body) {
   const originalFetch = globalThis.fetch;
   const originalUrl = process.env.ENGRAM_URL;
+  const originalChildFlag = process.env.GENTLE_PI_AGENTS_CHILD;
+  // This fixture models human input, even when tests run inside a subagent.
+  delete process.env.GENTLE_PI_AGENTS_CHILD;
   process.env.ENGRAM_URL = "http://127.0.0.1:17437";
   const calls = [];
   let registration = async (id) => ({ id, status: "created" });
@@ -35,6 +39,7 @@ async function fixture(body) {
     const path = new URL(url).pathname;
     const payload = init.body ? JSON.parse(init.body) : undefined;
     calls.push({ path, payload });
+    if (path === "/runtime-contract") return runtimeMetadataResponse(path);
     if (path === "/project/current") return new Response(JSON.stringify({ project: detectedProject }));
     if (path === "/sessions") return new Response(JSON.stringify(await registration(payload.id)));
     if (path === "/prompts") return promptResponse(payload);
@@ -65,6 +70,8 @@ async function fixture(body) {
   } finally {
     globalThis.fetch = originalFetch;
     if (originalUrl === undefined) delete process.env.ENGRAM_URL; else process.env.ENGRAM_URL = originalUrl;
+    if (originalChildFlag === undefined) delete process.env.GENTLE_PI_AGENTS_CHILD;
+    else process.env.GENTLE_PI_AGENTS_CHILD = originalChildFlag;
   }
 }
 

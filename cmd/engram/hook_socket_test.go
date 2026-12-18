@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -14,6 +15,7 @@ import (
 )
 
 func TestNativeHooksSocket(t *testing.T) {
+	t.Setenv("ENGRAM_DATA_DIR", t.TempDir())
 	listener, err := net.Listen("unix", filepath.Join(t.TempDir(), "hook.sock"))
 	if err != nil {
 		t.Skipf("Unix socket unavailable: %v", err)
@@ -21,6 +23,10 @@ func TestNativeHooksSocket(t *testing.T) {
 	var captures atomic.Int32
 	endpoint := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
+		case "/sessions/host":
+			w.WriteHeader(http.StatusNotFound)
+		case "/health":
+			hookLocalMockHealth(t, w)
 		case "/project/current":
 			_, _ = io.WriteString(w, `{"project":"socket-project","project_source":"config"}`)
 		case "/sessions":
@@ -50,7 +56,7 @@ func TestNativeHooksSocket(t *testing.T) {
 	t.Setenv("ENGRAM_PORT", "invalid")
 	input := []byte(`{"session_id":"host","cwd":"/work","prompt":"remember","tool_name":"mcp__engram__mem_save","tool_input":{}}`)
 	t.Run("lifecycle", func(t *testing.T) {
-		if got := runCodexLifecycle("codex-register", input, codexHookURL()); got != "host" {
+		if got := runCodexLifecycle("codex-register", input, codexHookURL(), false).SessionID; got != "host" {
 			t.Fatalf("registration = %q", got)
 		}
 	})
@@ -67,7 +73,7 @@ func TestNativeHooksSocket(t *testing.T) {
 		}
 	})
 	t.Run("claude", func(t *testing.T) {
-		if err := confirmHookSession("host", "/work", true); err != nil {
+		if _, err := confirmHookSessionWithin("host", "/work", true, runtime.GOOS, hookSessionConfirmationBudget()); err != nil {
 			t.Fatal(err)
 		}
 	})

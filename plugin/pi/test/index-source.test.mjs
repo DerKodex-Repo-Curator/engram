@@ -1,4 +1,8 @@
 import assert from "node:assert/strict";
+import { stripTypeScriptTypes } from "node:module";
+import "./plugin-sandbox.mjs";
+import { runtimeContractIdentity, runtimeContractID, RuntimeContractMismatchError } from "../runtime-contract.js";
+import { fixtureContract } from "./support/runtime-contract-fixture.mjs";
 import { EventEmitter } from "node:events";
 import { readFileSync } from "node:fs";
 import { createServer } from "node:net";
@@ -29,6 +33,39 @@ function extractFunctionBody(name, marker) {
     if (depth === 0) return source.slice(bodyStart + 1, index);
   }
   throw new Error(`${name} body not found`);
+}
+
+function extractClassDefinition(name) {
+  const start = source.indexOf(`class ${name} `);
+  assert.notEqual(start, -1, `${name} class not found`);
+  const bodyStart = source.indexOf("{", start);
+  let depth = 0;
+  for (let index = bodyStart; index < source.length; index += 1) {
+    if (source[index] === "{") depth += 1;
+    if (source[index] === "}") depth -= 1;
+    if (depth === 0) return source.slice(start, index + 1);
+  }
+  throw new Error(`${name} class body not found`);
+}
+
+// Shared mode (ENGRAM_SERVER_MODE unset), evaluated with the production helpers.
+// The session-owned branches are unreachable here; startup-lifecycle covers them.
+function sharedModeTransportSource() {
+  return `
+    const SERVER_MODE = undefined;
+    const SESSION_OWNED = false;
+    const CONFIGURED_HTTP_TOKEN = "";
+    const ownedToken = "";
+    function transportHeaders(json = false) {
+      ${extractFunctionBody("transportHeaders", "{\n  if (SERVER_MODE")}
+    }
+    function ownedModeConfiguration() {
+      ${extractFunctionBody("ownedModeConfiguration", "{\n  if (SERVER_MODE")}
+    }
+    async function startOwnedTransport() {
+      throw new Error("shared-mode fixture must not start an owned transport");
+    }
+  `;
 }
 
 function buildOptionalEnvironmentValueForTest() {
@@ -71,7 +108,12 @@ function buildExecuteMemoryToolForTest({ awaitWithAbort, initOnce, refreshProjec
     `
     let project = "engram";
     class EngramHttpError extends Error {}
+    class EngramUnavailableError extends Error {}
     class ForeignOwnershipError extends Error {}
+    function shouldScheduleEngramSelfHeal(error, failure) {
+      ${extractFunctionBody("shouldScheduleEngramSelfHeal", "{\n  return")}
+    }
+    const captureExplicitEndInvocation = () => undefined; // Coordination is covered through registered tools.
     const humanToolName = (toolName) => toolName;
     const createMemoryToolTransport = () => ({
       fetch: async () => null,
@@ -85,6 +127,7 @@ function buildExecuteMemoryToolForTest({ awaitWithAbort, initOnce, refreshProjec
     async function executeMemoryTool(toolName, params, ctx, signal) {
       ${body}
     }
+    executeMemoryTool.reachabilityError = () => new EngramUnavailableError();
     return executeMemoryTool;
     `,
   );
@@ -121,10 +164,12 @@ function buildEngramFetchForTest({
         this.data = data;
       }
     }
+    ${extractClassDefinition("EngramUnavailableError")}
+    ${sharedModeTransportSource()}
     function isTimeoutError(error) {
       ${extractFunctionBody("isTimeoutError", "{\n  return error instanceof Error")}
     }
-    ${["ENGRAM_WRITE_TIMEOUT_MS", "ENGRAM_READ_TIMEOUT_MS", "ENGRAM_DOCTOR_TIMEOUT_MS", "ENGRAM_SESSION_REGISTRATION_TIMEOUT_MS", "ENGRAM_READ_MAX_ATTEMPTS", "ENGRAM_SESSION_REGISTRATION_MAX_ATTEMPTS"].map((name) => {
+    ${["ENGRAM_WRITE_TIMEOUT_MS", "ENGRAM_READ_TIMEOUT_MS", "ENGRAM_DOCTOR_TIMEOUT_MS", "ENGRAM_FULL_DOCTOR_TIMEOUT_MS", "ENGRAM_SESSION_REGISTRATION_TIMEOUT_MS", "ENGRAM_READ_MAX_ATTEMPTS", "ENGRAM_SESSION_REGISTRATION_MAX_ATTEMPTS"].map((name) => {
       const declaration = source.match(new RegExp(`^const ${name} = \\d+;`, "m"));
       assert.ok(declaration, `${name} production policy missing`);
       return declaration[0];
@@ -136,9 +181,6 @@ function buildEngramFetchForTest({
     function isIdempotentSessionRegistration(path, method) {
       ${extractFunctionBody("isIdempotentSessionRegistration", "{\n  // Core uses")}
     }
-    function isSafeToReplay(path, method) {
-      ${extractFunctionBody("isSafeToReplay", "{\n  return")}
-    }
     function engramFetchPolicy(path, method) {
       ${extractFunctionBody("engramFetchPolicy", "{\n  if (isIdempotentSessionRegistration")}
     }
@@ -148,6 +190,7 @@ function buildEngramFetchForTest({
     function unreachableMessage() {
       return "gentle-engram could not reach the Engram HTTP server";
     }
+    const ensureRuntimeQualification = async () => {}; // Isolated transport-policy test; public tests qualify metadata.
     const engramFetchResult = async function engramFetchResult(path, opts = {}, allowGuardedRecovery = true) {
       ${body}
     };
@@ -170,6 +213,7 @@ function buildEngramFetchForTest({
 function buildScheduleEngramSelfHealForTest({ waitUnref, isEngramRunning, maxAttempts = 6, clearStartupRetryWindow = () => {} }) {
   const body = extractFunctionBody("scheduleEngramSelfHeal", "{\n  // Track every session");
   const forgetBody = extractFunctionBody("forgetSelfHealContext", "{\n  engramSelfHealContexts.delete");
+  const labelBody = extractFunctionBody("engramStatusLabel", "{\n  return `🧠");
   const factory = new Function(
     "waitUnref",
     "isEngramRunning",
@@ -180,7 +224,11 @@ function buildScheduleEngramSelfHealForTest({ waitUnref, isEngramRunning, maxAtt
     let engramSelfHealInFlight = false;
     const engramSelfHealContexts = new Map();
     const localEngramInstanceID = "00000000000000000000000000000000";
+    const project = "healed-project";
     const getSessionId = (ctx) => ctx.sessionManager?.getSessionId();
+    function engramStatusLabel(state) {
+      ${labelBody}
+    }
     function forgetSelfHealContext(sessionId) {
       ${forgetBody}
     }
@@ -207,8 +255,12 @@ function buildInitializeEngramServerForTest({
   instanceID = "00000000000000000000000000000000",
   engramUrl = "http://127.0.0.1:7437",
   legacyMessage = "legacy server message",
+  startupAllowed = true,
+  resolveInstanceID = () => instanceID,
 }) {
-  const body = extractFunctionBody("initializeEngramServer", "{\n  if (CONFIGURED_ENGRAM_URL");
+  // Extract from the opening brace, retaining the policy gate rather than
+  // skipping to the old URL early return.
+  const body = extractFunctionBody("initializeEngramServer", "{\n");
   class DeterministicStartupError extends Error {}
   const factory = new Function(
     "CONFIGURED_ENGRAM_URL",
@@ -220,14 +272,21 @@ function buildInitializeEngramServerForTest({
     "ENGRAM_URL",
     "legacyEngramServerMessage",
     "DeterministicStartupError",
+    "ENGRAM_STARTUP_ALLOWED",
+    "resolveInstanceID",
     `
+    const ENGRAM_DISABLED_NOTICE = "Engram memory is disabled by startup policy";
     let localEngramInstanceID = "";
     class ForeignOwnershipError extends DeterministicStartupError {
       constructor(evidence) { super("Engram server ownership mismatch at " + ENGRAM_URL); this.evidence = evidence; }
     }
     const localEngramVersion = () => "unknown";
     const missingInstanceIdentityMessage = () => "missing identity";
-    const localInstanceID = () => instanceID;
+    function requireLocalHealthOwnership(health) {
+      ${extractFunctionBody("requireLocalHealthOwnership", "{\n  if (health.status")}
+    }
+    const localInstanceID = resolveInstanceID;
+    ${sharedModeTransportSource()}
     async function initializeEngramServer() {
       ${body}
     }
@@ -248,7 +307,24 @@ function buildInitializeEngramServerForTest({
     engramUrl,
     () => legacyMessage,
     DeterministicStartupError,
+    startupAllowed,
+    resolveInstanceID,
   );
+}
+
+for (const configuredUrl of [false, true]) {
+  test(`initialization policy gate precedes identity and URL early return (configured URL=${configuredUrl})`, async () => {
+    const effects = [];
+    const initialize = buildInitializeEngramServerForTest({
+      configuredUrl, startupAllowed: false,
+      resolveInstanceID: () => { effects.push("identity"); return "unused"; },
+      probeEngramHealth: async () => { effects.push("health"); return "ready"; },
+      spawnAndWaitForEngram: async () => { effects.push("spawn"); },
+      waitForEngramReadiness: async () => { effects.push("wait"); },
+    });
+    await assert.rejects(initialize(), /memory is disabled by startup policy/);
+    assert.deepEqual(effects, [], "disabled initialization has no identity, HTTP, spawn or readiness effects");
+  });
 }
 
 function buildLocalInstanceIDForTest({ spawnSync, DeterministicStartupError = class extends Error {}, instanceIDFailureMessage = buildInstanceIDFailureMessageForTest() }) {
@@ -307,6 +383,7 @@ function buildProbeEngramHealthForTest({ fetch, isTimeoutError }) {
     "AbortSignal",
     `
     let engramServerVersion = "unknown";
+    ${sharedModeTransportSource()}
     function hasConnectionRefusedCode(value, depth = 0) {
       ${refusedBody}
     }
@@ -409,6 +486,7 @@ function buildWaitForEngramReadinessForTest({ probeEngramHealth, pollMs = 5 }) {
     "ENGRAM_URL",
     "ENGRAM_STARTUP_POLL_MS",
     `
+    const requireLocalHealthOwnership = () => {};
     function waitCancellable(ms, signal) {
       ${extractFunctionBody("waitCancellable", "{\n  return new Promise")}
     }
@@ -434,6 +512,7 @@ function buildSpawnAndWaitForEngramForTest({ spawn, probeEngramHealth, pollMs = 
     "ENGRAM_URL",
     "ENGRAM_STARTUP_POLL_MS",
     `
+    const requireLocalHealthOwnership = () => {};
     function waitCancellable(ms, signal) {
       ${extractFunctionBody("waitCancellable", "{\n  return new Promise")}
     }
@@ -442,6 +521,14 @@ function buildSpawnAndWaitForEngramForTest({ spawn, probeEngramHealth, pollMs = 
     }
     function stopAbandonedChild(proc) {
       ${extractFunctionBody("stopAbandonedChild", "{\n  if (proc === undefined) return;")}
+    }
+    function basename(path) {
+      const index = Math.max(path.lastIndexOf("/"), path.lastIndexOf("\\\\"));
+      return index === -1 ? path : path.slice(index + 1);
+    }
+    const SESSION_SCRATCH_NAME = /^(?:gp|ga)[A-Za-z0-9]{6}$/;
+    function detachedServeEnv(env) {
+      ${extractFunctionBody("detachedServeEnv", "{\n  // Opt into cloud autosync")}
     }
     function spawnAndWaitForEngram(deadline, expectedID = "") {
       ${spawnBody}
@@ -456,7 +543,12 @@ function buildEnsureSessionForTest(engramFetch) {
   const body = extractFunctionBody("ensureSession", "{\n  const key")
     .replace("const body: SessionBody", "const body")
     .replace("let acknowledgement: unknown;", "let acknowledgement;");
+  const provenanceBody = extractFunctionBody("captureProjectProvenance", "{\n  return {");
   const factory = new Function("knownSessions", "registeredSessionProjects", "sessionRegistrationsInFlight", "sessionRegistrationProjects", "sessionProjectConflict", "sessionProjectConflictFromResponse", "engramFetch", "project", "directory", `
+    let detectedProjectEvidence;
+    function captureProjectProvenance(cwd, target, detected = detectedProjectEvidence) {
+      ${provenanceBody}
+    }
     return async function ensureSession(sessionId, sessionProject = project, fetch = engramFetch, renew = false) {
       ${body}
     };
@@ -477,11 +569,12 @@ function buildEnsureSessionForTest(engramFetch) {
 
 function buildProjectDetectionBoundaryForTest() {
   const safeProjectBody = extractFunctionBody("isSafeDetectedProject", "{\n  const candidate");
-  const applyBody = extractFunctionBody("applyDetectedProject", "{\n  if (!detected)");
+  const applyBody = extractFunctionBody("applyDetectedProject", "{\n  detectedProjectEvidence = detected;");
   const messageBody = extractFunctionBody("projectResolutionMessage", "{\n  const choices");
   const requireBody = extractFunctionBody("requireResolvedProject", "{\n  if (projectResolutionError)");
   const factory = new Function(`
     let project = "fallback-project";
+    let detectedProjectEvidence;
     let projectResolutionError;
     let projectDetectionPending = false;
     function isSafeDetectedProject(detected) {
@@ -622,6 +715,43 @@ test("memory protocol declares gentle-engram as the Pi-native provider", () => {
   assert.match(source, /These instructions are injected by gentle-engram, the Pi-native memory provider/);
   assert.match(source, /Use the memory tools named in this section as the authoritative Pi memory contract/);
   assert.match(source, /Do not infer alternative Engram tool names from other integrations/);
+});
+
+test("memory protocol enforces the canonical topic workflow", () => {
+  const workflowStart = source.indexOf("### CANONICAL TOPIC WORKFLOW");
+  assert.notEqual(workflowStart, -1, "canonical topic workflow section missing");
+  const nextHeading = source.indexOf("\n### ", workflowStart + 1);
+  const workflow = source.slice(workflowStart, nextHeading);
+
+  assert.match(workflow, /SEARCH first[\s\S]*mem_search/);
+  assert.match(workflow, /READ in full[\s\S]*mem_get_observation/);
+  assert.match(workflow, /search snippets are not enough/);
+  assert.match(workflow, /SAME bounded topic[\s\S]*mem_update[\s\S]*by ID/);
+  assert.match(workflow, /preserve every still-valid fact/);
+  assert.match(workflow, /Record superseded facts as history/);
+  assert.match(workflow, /Genuinely new topic[\s\S]*mem_save/);
+  assert.match(workflow, /If the learning is already covered, write nothing/);
+  assert.match(workflow, /Ambiguous identity or failed lookup[\s\S]*Do not blindly overwrite/);
+  assert.match(workflow, /A failed read is not evidence of absence/);
+  assert.match(workflow, /Never merge across projects or scopes/);
+  assert.match(workflow, /hint, not proof of identity/);
+
+  assert.doesNotMatch(workflow, /Call `mem_save` IMMEDIATELY/);
+  assert.match(workflow, /verified knowledge that is durable and costly to reconstruct/);
+  assert.match(workflow, /decisions with rationale[\s\S]*non-obvious root causes[\s\S]*real constraints/);
+  assert.match(workflow, /Group related conclusions deliberately, not every task, response, or event/);
+  assert.match(source, /Format for \\`mem_update\\`:/);
+  assert.match(source, /expected_project[\s\S]*project that owns the observation/);
+  assert.match(source, /full rewritten content including every still-valid fact/);
+});
+
+test("memory tool descriptions carry the canonical workflow guidance", () => {
+  assert.match(source, /mem_search: Type\.Object\(\{[\s\S]*Search existing memories before saving; snippets are not enough to decide identity/);
+  assert.match(source, /mem_get_observation: Type\.Object\(\{[\s\S]*Read in full before deciding identity or updating/);
+  assert.match(source, /mem_save: Type\.Object\(\{[\s\S]*New topics only: search and read first; use mem_update for an existing topic/);
+  assert.match(source, /mem_update: Type\.Object\(\{[\s\S]*Update an existing observation by ID; preserve still-valid facts and keep its topic_key/);
+  assert.match(source, /mem_save: Type\.Object\(\{[\s\S]*Stable, deliberate topic key; reuse via mem_update rather than duplicating/);
+  assert.match(source, /mem_update: Type\.Object\(\{[\s\S]*Keep the existing topic_key unless the topic itself changed/);
 });
 
 test("an inconclusive health probe still attempts the spawn", async () => {
@@ -813,6 +943,9 @@ test("normalization preserves typed ownership evidence without text classificati
     constructor(evidence, message) { super(message); this.evidence = evidence; }
   }
   const normalize = new Function("ForeignOwnershipError", "ENGRAM_URL", `
+    const diagnosticTool = "mem_doctor";
+    class RuntimeContractError extends Error {}
+    class EngramUnavailableError extends Error {}
     return function normalizeInitializationError(error) {
       ${extractFunctionBody("normalizeInitializationError", "{\n  const message")}
     };
@@ -1327,17 +1460,17 @@ test("a deterministic startup failure rechecks on a fixed 5s cadence that never 
 
 test("self-heal observing the expected identity clears the startup retry window", async () => {
   let clears = 0;
-  let statusCleared = false;
+  let statusText;
   const { scheduleEngramSelfHeal } = buildScheduleEngramSelfHealForTest({
     waitUnref: () => Promise.resolve(),
     isEngramRunning: async () => true,
     clearStartupRetryWindow: () => { clears += 1; },
   });
-  scheduleEngramSelfHeal({ ui: { setStatus: () => { statusCleared = true; } } });
+  scheduleEngramSelfHeal({ ui: { setStatus: (_key, text) => { statusText = text; } } });
   await flush();
 
   assert.equal(clears, 1, "a confirmed recovery reconnects the next tool call immediately");
-  assert.equal(statusCleared, true, "the stale status label is still cleared");
+  assert.equal(statusText, "🧠 healed-project · ready", "the stale status label is replaced by the ready label");
 });
 
 test("self-heal that never observes the server does not clear the startup retry window", async () => {
@@ -1498,7 +1631,8 @@ test("Pi cancellation aborts a held native HTTP request before it can return a l
 
   try {
     const pending = engramFetch("/held", { signal: controller.signal });
-    await requestStarted;
+    // A request that fails before dispatch must fail this test, not hang the file.
+    await Promise.race([requestStarted, pending]);
     controller.abort();
     await assert.rejects(pending, (error) => error?.name === "AbortError");
     await requestAborted;
@@ -1579,23 +1713,109 @@ test("cancelling initialization, project detection, or active memory work propag
   assert.match(source, /catch \(error\) \{\s*if \(signal\?\.aborted\) throw error;/);
 });
 
-test("a non-cancellation initialization failure still reports an outage and schedules recovery", async () => {
+test("a rejected compatibility flow reports its error without scheduling a health probe", async () => {
   const statuses = [];
   let recoveries = 0;
   const executeMemoryTool = buildExecuteMemoryToolForTest({
     awaitWithAbort: buildAwaitWithAbortForTest(),
-    initOnce: async () => { throw new Error("startup failed"); },
-    refreshProjectDetection: async () => assert.fail("failed initialization must not reach project detection"),
-    callMemoryTool: async () => assert.fail("failed initialization must not call memory"),
+    initOnce: async () => {},
+    refreshProjectDetection: async () => {},
+    callMemoryTool: async () => { throw new Error("root resume compatibility rejected"); },
     scheduleEngramSelfHeal: () => { recoveries += 1; },
   });
 
   const result = await executeMemoryTool("mem_search", {}, { ...sessionCtx("session", statuses), cwd: "/work" });
 
   assert.equal(result.isError, true);
-  assert.equal(result.details.error, "startup failed");
-  assert.deepEqual(statuses, [["engram", "🧠 engram · error"]]);
+  assert.equal(result.details.error, "root resume compatibility rejected");
+  assert.deepEqual(statuses, [["engram", "🧠 engram · mem_search…"], ["engram", "🧠 engram · error"]]);
+  assert.equal(recoveries, 0);
+});
+
+test("a typed reachability failure still schedules self-heal", async () => {
+  const statuses = [];
+  let recoveries = 0;
+  let unreachable;
+  const executeMemoryTool = buildExecuteMemoryToolForTest({
+    awaitWithAbort: buildAwaitWithAbortForTest(),
+    initOnce: async () => {},
+    refreshProjectDetection: async () => {},
+    callMemoryTool: async () => { throw unreachable; },
+    scheduleEngramSelfHeal: () => { recoveries += 1; },
+  });
+  unreachable = executeMemoryTool.reachabilityError();
+
+  const result = await executeMemoryTool("mem_search", {}, { ...sessionCtx("session", statuses), cwd: "/work" });
+
+  assert.equal(result.isError, true);
   assert.equal(recoveries, 1);
+});
+
+// Adapter-level execution of production bodies, not SDK/child-process integration.
+// Only the owned startup acknowledgement is simulated; real recovery does not qualify
+// metadata itself, so it must not recursively await the current qualification flight.
+async function controlledOwnedQualification(incompatible = false) {
+  const factory = new Function("runtimeContractIdentity", "runtimeContractID", "RuntimeContractMismatchError", "contract", "incompatible", stripTypeScriptTypes(`function build() {
+    const coreProfile = false, diagnosticTool = "mem_doctor";
+    let ENGRAM_URL = "http://retired.invalid", ownedToken = "synthetic-old";
+    const SESSION_OWNED = true, SERVER_MODE = "session-owned", CONFIGURED_HTTP_TOKEN = "", CONFIGURED_ENGRAM_URL = undefined;
+    let localEngramInstanceID = contract.instance_id;
+    let acceptedRuntimeQualification, runtimeQualificationFlight;
+    let initializationGeneration = 1, recoveredInitializationGeneration = 0, recoveryFlight;
+    const ENGRAM_WRITE_TIMEOUT_MS = 3000;
+    class DeterministicStartupError extends Error {}
+    class RuntimeContractError extends DeterministicStartupError {}
+    class EngramUnavailableError extends Error {}
+    const effectiveTransportToken = () => SESSION_OWNED ? ownedToken : CONFIGURED_HTTP_TOKEN;
+    function transportHeaders(json = false) { ${extractFunctionBody("transportHeaders", "{\n  if (SERVER_MODE")} }
+    function runtimeContractFailure(reason) { ${extractFunctionBody("runtimeContractFailure", "{\n  return")} }
+    function throwIfAborted(signal) { ${extractFunctionBody("throwIfAborted", "{\n  if (!signal")} }
+    function awaitWithAbort(promise, signal) { ${extractFunctionBody("awaitWithAbort", "{\n  if (!signal")} }
+    function isConnectionRefusedError(error) { return error?.code === "ECONNREFUSED"; }
+    let refuse = false, recoveries = 0;
+    const requests = [];
+    async function fetch(url, init) {
+      requests.push([url, new Headers(init.headers).get("authorization")]);
+      if (refuse) { refuse = false; throw Object.assign(new Error("connection refused"), { code: "ECONNREFUSED" }); }
+      return Response.json(contract);
+    }
+    async function initializeEngramServer() {
+      // Model startOwnedTransportOnce's acknowledged fresh endpoint/token and instance.
+      recoveries++;
+      ENGRAM_URL = "http://replacement.invalid";
+      ownedToken = "synthetic-new";
+      localEngramInstanceID = contract.instance_id;
+    }
+    function recoverImplicitEngramServer() { ${extractFunctionBody("recoverImplicitEngramServer", "{\n  const generation")} }
+    async function ensureRuntimeQualification(signal, startupDeadline) { ${extractFunctionBody("ensureRuntimeQualification", "{\n  throwIfAborted")} }
+    return async () => {
+      await ensureRuntimeQualification();
+      if (incompatible) contract.operations = {};
+      else refuse = true;
+      let result = "qualified";
+      try { await ensureRuntimeQualification(); } catch (error) { result = error.message; }
+      return { requests, result, recoveries };
+    };
+  }`) + "\nreturn build();");
+  return factory(runtimeContractIdentity, runtimeContractID, RuntimeContractMismatchError, fixtureContract(), incompatible)();
+}
+
+test("controlled owned qualification preserves the production mismatch diagnostic", async () => {
+  const observed = await controlledOwnedQualification(true);
+  assert.match(observed.result, /readable but incompatible contract/);
+  assert.match(observed.result, /missing operations:/);
+  assert.equal(observed.recoveries, 0);
+});
+
+test("controlled owned qualification retries a coherent current transport after refusal", async () => {
+  const observed = await controlledOwnedQualification();
+  assert.deepEqual(observed.requests, [
+    ["http://retired.invalid/runtime-contract", "Bearer synthetic-old"],
+    ["http://retired.invalid/runtime-contract", "Bearer synthetic-old"],
+    ["http://replacement.invalid/runtime-contract", "Bearer synthetic-new"],
+  ], "new private credentials must never be sent to the retired endpoint");
+  assert.equal(observed.recoveries, 1);
+  assert.equal(observed.result, "qualified", "same-instance acknowledged owned recovery stays usable");
 });
 
 test("already-cancelled preflight observes a later shared initialization rejection", async () => {
@@ -1613,7 +1833,7 @@ test("already-cancelled preflight observes a later shared initialization rejecti
   await flush();
 
   assert.match(source, /if \(signal\.aborted\) \{\s*void promise\.then\(/);
-  assert.match(source, /const data = await awaitWithAbort\(callMemoryTool\(toolName, params, ctx, transport\.fetch, appendEntry, transport\.transportFailure\), signal\);/);
+  assert.match(source, /const data = await awaitWithAbort\(callMemoryTool\(toolName, params, ctx, transport\.fetch, appendEntry, transport\.transportFailure, endInvocation\), signal\);/);
 });
 
 test("transport policies bound read, doctor and registration retries independently of writes", () => {
@@ -1624,6 +1844,71 @@ test("transport policies bound read, doctor and registration retries independent
   assert.match(source, /const ENGRAM_READ_MAX_ATTEMPTS = 3;/);
   assert.match(source, /const ENGRAM_SESSION_REGISTRATION_MAX_ATTEMPTS = 2;/);
   assert.match(source, /return \{ operation: "write", timeoutMs: ENGRAM_WRITE_TIMEOUT_MS, maxAttempts: 1, replaySafe: false \};/);
+});
+
+test("full doctor returns a report that takes longer than the filtered deadline", async () => {
+  const originalFetch = globalThis.fetch;
+  const deadlines = [];
+  const waits = [];
+  const report = { status: "blocked", checks: [{ key: "storage", status: "error" }] };
+  globalThis.fetch = async (_url, init) => {
+    deadlines.push(init.signal);
+    return { status: 200, ok: true, async json() {
+      if (init.signal <= 33000) throw new DOMException("deadline", "TimeoutError");
+      return report;
+    } };
+  };
+
+  try {
+    const { engramFetchResult } = buildEngramFetchForTest({
+      wait: async (ms) => { waits.push(ms); },
+      abortSignal: { timeout: (ms) => ms },
+    });
+    assert.deepEqual(await engramFetchResult("/doctor?project=fixture"), { data: report });
+    assert.deepEqual(deadlines, [45000]);
+    assert.deepEqual(waits, []);
+  } finally { globalThis.fetch = originalFetch; }
+});
+
+test("full doctor stops after one bounded GET when the server stalls", async () => {
+  const originalFetch = globalThis.fetch;
+  const deadlines = [];
+  const waits = [];
+  globalThis.fetch = async (_url, init) => {
+    deadlines.push(init.signal);
+    throw new DOMException("deadline", "TimeoutError");
+  };
+
+  try {
+    const { engramFetchResult } = buildEngramFetchForTest({
+      wait: async (ms) => { waits.push(ms); },
+      abortSignal: { timeout: (ms) => ms },
+    });
+    assert.deepEqual(await engramFetchResult("/doctor?project=fixture&check=%20"), {
+      data: null, transportFailure: { operation: "doctor", outcome: "timed_out", timeoutMs: 45000 },
+    });
+    assert.deepEqual(deadlines, [45000]);
+    assert.deepEqual(waits, []);
+  } finally { globalThis.fetch = originalFetch; }
+});
+
+test("full doctor does not redispatch after connection refusal and recovery", async () => {
+  const originalFetch = globalThis.fetch;
+  let calls = 0;
+  let recoveries = 0;
+  globalThis.fetch = async () => {
+    calls++;
+    if (calls === 1) throw new Error("connection refused");
+    return Response.json({ status: "ok" });
+  };
+  try {
+    const { engramFetchResult } = buildEngramFetchForTest({
+      recover: async () => { recoveries++; return true; },
+    });
+    await assert.rejects(() => engramFetchResult("/doctor"), /could not reach the Engram HTTP server/);
+    assert.equal(calls, 1);
+    assert.equal(recoveries, 1);
+  } finally { globalThis.fetch = originalFetch; }
 });
 
 test("doctor body timeout retries within policy and preserves a successful second response", async () => {
@@ -1639,7 +1924,7 @@ test("doctor body timeout retries within policy and preserves a successful secon
   };
   try {
     const { engramFetchResult } = buildEngramFetchForTest({ wait: async (ms) => waits.push(ms) });
-    assert.deepEqual(await engramFetchResult("/doctor/read"), { data: { status: "healthy" } });
+    assert.deepEqual(await engramFetchResult("/doctor?project=fixture&check=storage"), { data: { status: "healthy" } });
     assert.equal(calls, 2);
     assert.deepEqual(waits, [150]);
   } finally { globalThis.fetch = originalFetch; }
@@ -1676,7 +1961,7 @@ test("read body timeout exhausts exactly three attempts; registration body timeo
   };
   try {
     const { engramFetchResult } = buildEngramFetchForTest({ wait: async () => {} });
-    assert.deepEqual(await engramFetchResult("/doctor/read"), { data: null, transportFailure: { operation: "doctor", outcome: "timed_out", timeoutMs: 15000 } });
+    assert.deepEqual(await engramFetchResult("/doctor?project=fixture&check=storage"), { data: null, transportFailure: { operation: "doctor", outcome: "timed_out", timeoutMs: 15000 } });
     assert.equal(calls, 3);
     assert.deepEqual(await engramFetchResult("/sessions", { method: "POST" }), { data: null, transportFailure: { operation: "session-registration", outcome: "unknown", timeoutMs: 5000 } });
     assert.equal(calls, 5);
@@ -1694,7 +1979,7 @@ test("non-success response retains known HTTP status when its body times out", a
   };
   try {
     const { engramFetchResult } = buildEngramFetchForTest();
-    await assert.rejects(() => engramFetchResult("/doctor/read"), (error) => error.name === "EngramHttpError" && error.status === 503);
+    await assert.rejects(() => engramFetchResult("/doctor?project=fixture&check=storage"), (error) => error.name === "EngramHttpError" && error.status === 503);
     await assert.rejects(() => engramFetchResult("/observations", { method: "POST" }), (error) => error.name === "EngramHttpError" && error.status === 503);
     assert.equal(calls, 2, "known HTTP errors must not be retried or called unknown");
   } finally { globalThis.fetch = originalFetch; }
@@ -1745,6 +2030,11 @@ test("caller abort propagates instead of being classified as transport timeout",
   const originalFetch = globalThis.fetch;
   const controller = new AbortController();
   globalThis.fetch = async (_url, init) => new Promise((_resolve, reject) => {
+    // Qualification can yield before dispatch; match fetch's pre-aborted rejection.
+    if (init.signal.aborted) {
+      reject(init.signal.reason);
+      return;
+    }
     init.signal.addEventListener("abort", () => reject(init.signal.reason), { once: true });
   });
   try {
@@ -1764,7 +2054,7 @@ test("safe reads and doctor retry timeouts, while socket failures leave writes u
   };
   try {
     const { engramFetchResult } = buildEngramFetchForTest();
-    for (const [path, operation] of [["/observations", "read"], ["/doctor", "doctor"]]) {
+    for (const [path, operation] of [["/observations", "read"], ["/doctor?project=fixture&check=storage", "doctor"]]) {
       calls = 0;
       assert.deepEqual(await engramFetchResult(path), { data: null, transportFailure: { operation, outcome: "timed_out", timeoutMs: operation === "doctor" ? 15000 : 10000 } });
       assert.equal(calls, 3);
@@ -1859,7 +2149,7 @@ test("an unsafe write connection failure reports the generic unavailable error",
 });
 
 test("the tool layer distinguishes uncertain writes from safe reads and registration", () => {
-  const factory = new Function("ENGRAM_URL", `return function unreachableMessage(failure) {
+  const factory = new Function("ENGRAM_URL", `const diagnosticTool = "mem_doctor"; return function unreachableMessage(failure) {
     ${extractFunctionBody("unreachableMessage", "{\n  if (failure")}
   };`);
   const unreachableMessage = factory("http://127.0.0.1:7437");
@@ -2052,7 +2342,7 @@ test("a mid-session local refusal restarts once and replays a safe read", async 
   }
 });
 
-test("self-heal clears the stale engram status once the server becomes reachable again", async () => {
+test("self-heal restores the ready engram status once the server becomes reachable again", async () => {
   const statusCalls = [];
   const ctx = { ui: { setStatus: (key, text) => statusCalls.push([key, text]) } };
   const { scheduleEngramSelfHeal, isInFlight } = buildScheduleEngramSelfHealForTest({
@@ -2062,7 +2352,7 @@ test("self-heal clears the stale engram status once the server becomes reachable
   scheduleEngramSelfHeal(ctx);
   assert.equal(isInFlight(), true);
   await flush();
-  assert.deepEqual(statusCalls, [["engram", undefined]]);
+  assert.deepEqual(statusCalls, [["engram", "🧠 healed-project · ready"]]);
   assert.equal(isInFlight(), false);
 });
 
@@ -2083,7 +2373,7 @@ test("self-heal does not start a second probe while one is already in flight", a
   assert.equal(isInFlight(), false);
 });
 
-test("self-heal clears the stale status on every session that observed the outage", async () => {
+test("self-heal restores the ready status on every session that observed the outage", async () => {
   const sessionA = [];
   const sessionB = [];
   const { scheduleEngramSelfHeal } = buildScheduleEngramSelfHealForTest({
@@ -2093,8 +2383,8 @@ test("self-heal clears the stale status on every session that observed the outag
   scheduleEngramSelfHeal({ ui: { setStatus: (key, text) => sessionA.push([key, text]) } });
   scheduleEngramSelfHeal({ ui: { setStatus: (key, text) => sessionB.push([key, text]) } });
   await flush();
-  assert.deepEqual(sessionA, [["engram", undefined]]);
-  assert.deepEqual(sessionB, [["engram", undefined]], "second session must not keep a stale error label");
+  assert.deepEqual(sessionA, [["engram", "🧠 healed-project · ready"]]);
+  assert.deepEqual(sessionB, [["engram", "🧠 healed-project · ready"]], "second session must not keep a stale error label");
 });
 
 test("a session that shuts down mid-outage is dropped instead of having its dead UI touched", async () => {
@@ -2108,7 +2398,7 @@ test("a session that shuts down mid-outage is dropped instead of having its dead
   scheduleEngramSelfHeal(sessionCtx("session-gone", shutDown));
   forgetSelfHealContext("session-gone");
   await flush();
-  assert.deepEqual(alive, [["engram", undefined]]);
+  assert.deepEqual(alive, [["engram", "🧠 healed-project · ready"]]);
   assert.deepEqual(shutDown, [], "a shut-down session must not have its status touched");
 });
 
@@ -2139,8 +2429,9 @@ test("self-heal gives up after exhausting its attempt budget without clearing th
   assert.equal(isInFlight(), false);
 });
 
-test("only reachability failures schedule self-heal, HTTP errors from a live server do not", () => {
-  assert.match(source, /if \(!\(error instanceof EngramHttpError\)\) scheduleEngramSelfHeal\(ctx\);/);
+test("only typed reachability failures schedule self-heal", () => {
+  assert.match(source, /return failure !== undefined \|\| error instanceof EngramUnavailableError;/);
+  assert.match(source, /if \(shouldScheduleEngramSelfHeal\(error, failure\)\) scheduleEngramSelfHeal\(ctx\);/);
 });
 
 test("waitUnref schedules a background timer that does not keep the process alive", async () => {
@@ -2194,11 +2485,12 @@ test("native tool fetch preserves HTTP error status", async () => {
 test("native tool unavailable error names the Pi-native HTTP path", () => {
   assert.match(source, /gentle-engram could not reach the Engram HTTP server/);
   assert.match(source, /Pi-native mem_\* tools are registered/);
-  assert.match(source, /Run mem_doctor or restart Engram/);
+  assert.match(source, /const diagnosticTool = coreProfile .* "mem_doctor"/);
+  assert.match(source, /Run \$\{diagnosticTool\} or restart Engram/);
 });
 
 test("mem_review is registered as a Pi-native executable memory tool", () => {
-  assert.match(source, /const ENGRAM_TOOLS = \[[\s\S]*"mem_review"/);
+  assert.ok(JSON.parse(readFileSync(new URL("../runtime-contract.json", import.meta.url), "utf8")).operations.mem_review);
   assert.match(source, /mem_review: Type\.Object\(\{[\s\S]*action: Type\.String\(\{ description: "Action: list \| mark_reviewed" \}\)/);
   assert.match(source, /mem_review: Type\.Object\(\{[\s\S]*project: optionalString\("Optional project selector: filters list and scopes mark_reviewed; list remains global when omitted"\)/);
   assert.doesNotMatch(source, /project: optionalString\("Optional project filter for action=list"\)/);
@@ -2207,7 +2499,7 @@ test("mem_review is registered as a Pi-native executable memory tool", () => {
   assert.match(source, /case "mem_review":[\s\S]*action === "list"[\s\S]*fetch\(`\/review\$\{queryString\(\{ project: requestedProject, limit: params\.limit, all_projects: requestedProject \? undefined : true \}\)\}`\)/);
   assert.match(source, /case "mem_review":[\s\S]*action === "mark_reviewed"[\s\S]*if \(!requestedProject\) requireResolvedProject\(\);[\s\S]*fetch\(`\/review\/mark_reviewed\$\{queryString\(\{ project: activeProject \}\)\}`/);
   assert.match(source, /case "mem_review":[\s\S]*body: \{ observation_id: params\.observation_id \|\| params\.id \}/);
-  assert.match(source, /for \(const toolName of ENGRAM_TOOLS\)[\s\S]*executeMemoryTool\(toolName/);
+  assert.match(source, /for \(const toolName of ENGRAM_TOOL_NAMES\)[\s\S]*executeMemoryTool\(toolName/);
 });
 
 test("mem_stats explicitly requests its global aggregate contract", () => {
@@ -2228,4 +2520,37 @@ test("background diagnostics remain safe when formatting or delivery fails", () 
   assert.doesNotThrow(() => warn("/prompts", { toString() { throw new Error("format failed"); } }));
   assert.doesNotThrow(() => warn("/prompts", "failure", { hasUI: true, ui: {} }));
   assert.equal(stderr.length, 0);
+});
+
+test("concurrent owned startups share one in-flight start so no child is orphaned", async () => {
+  const body = extractFunctionBody("startOwnedTransport", "{\n  ownedStart");
+  let starts = 0;
+  let release;
+  const startOwnedTransport = new Function("startOwnedTransportOnce", `
+    let ownedStart;
+    return function startOwnedTransport() {
+      ${body}
+    };
+  `)(() => {
+    starts += 1;
+    return new Promise((resolve) => { release = resolve; });
+  });
+  const first = startOwnedTransport();
+  const second = startOwnedTransport();
+  assert.equal(starts, 1, "a second caller during startup must not spawn another child");
+  release();
+  await Promise.all([first, second]);
+  const restart = startOwnedTransport();
+  assert.equal(starts, 2, "a finished start does not block a later restart");
+  release();
+  await restart;
+});
+
+test("the detached serve spawn does not hand the session scratch temp to the server", () => {
+  const start = source.indexOf('proc = spawn(ENGRAM_BIN, ["serve"]');
+  assert.notEqual(start, -1, "detached serve spawn not found");
+  const call = source.slice(start, source.indexOf("});", start));
+  assert.match(call, /env: detachedServeEnv\(process\.env\)/);
+  assert.doesNotMatch(call, /\.\.\.process\.env/);
+  assert.match(source, /const SESSION_SCRATCH_NAME = \/\^\(\?:gp\|ga\)\[A-Za-z0-9\]\{6\}\$\//);
 });

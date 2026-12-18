@@ -174,11 +174,51 @@ func testConfig(t *testing.T) store.Config {
 
 func withArgs(t *testing.T, args ...string) {
 	t.Helper()
+	// Normal main() now changes process TEMP/TMP on Windows. Restore those
+	// values before deleting any root they may reference, and keep an otherwise
+	// unconfigured mocked-store dispatch away from the user's default data dir.
+	if runtime.GOOS == "windows" && len(args) > 1 {
+		switch strings.ToLower(strings.TrimSpace(args[1])) {
+		case "test", "compatibility", "migrate-copy", "version", "--version", "-v", "help", "--help", "-h", "init", "hook":
+		default:
+			isolateMainStartup(t)
+		}
+	}
 	old := os.Args
 	os.Args = args
 	t.Cleanup(func() {
 		os.Args = old
 	})
+}
+
+// isolateMainStartup leaves explicit fixture configs and configuration errors
+// intact. Only the resolved real default is redirected; no home files are read.
+func isolateMainStartup(t *testing.T) {
+	t.Helper()
+	root := t.TempDir() // Register deletion before environment restoration (LIFO).
+	for _, key := range []string{"TEMP", "TMP"} {
+		value, present := os.LookupEnv(key)
+		t.Cleanup(func() {
+			if present {
+				_ = os.Setenv(key, value)
+			} else {
+				_ = os.Unsetenv(key)
+			}
+		})
+	}
+	oldConfig := storeDefaultConfig
+	storeDefaultConfig = func() (store.Config, error) {
+		cfg, err := oldConfig()
+		if err != nil {
+			return cfg, err
+		}
+		defaultCfg, defaultErr := store.DefaultConfig()
+		if defaultErr == nil && cfg.DataDir == defaultCfg.DataDir {
+			cfg.DataDir = filepath.Join(root, "data")
+		}
+		return cfg, nil
+	}
+	t.Cleanup(func() { storeDefaultConfig = oldConfig })
 }
 
 func withCwd(t *testing.T, dir string) {
@@ -471,6 +511,24 @@ func TestPrintUsage(t *testing.T) {
 	} {
 		if !strings.Contains(stdout, token) {
 			t.Fatalf("usage missing cloud serve env/runtime rule %q: %q", token, stdout)
+		}
+	}
+}
+
+func TestHelpDocumentsUpdateCheckOptOut(t *testing.T) {
+	stdout, stderr := captureOutput(t, func() { printUsage() })
+	if stderr != "" {
+		t.Fatalf("unexpected stderr: %q", stderr)
+	}
+	environment := stdout[strings.Index(stdout, "Environment:"):]
+	for _, want := range []string{
+		"ENGRAM_NO_UPDATE_CHECK",
+		"Set to 1 to disable GitHub release update checks for every caller",
+		"including the TUI",
+		"true, yes, and on are also accepted",
+	} {
+		if !strings.Contains(environment, want) {
+			t.Errorf("help missing %q in the Environment block", want)
 		}
 	}
 }
@@ -1049,6 +1107,250 @@ func TestCmdSaveExplicitProjectFlagBeatsEnvironmentOverride(t *testing.T) {
 	assertCmdSaveOwnedBy(t, cfg, "Flag-Project", "flag-project")
 }
 
+func TestCmdSaveResolvesConfiguredOrgWithoutFlag(t *testing.T) {
+	stubExitWithPanic(t)
+	cfg := testConfig(t)
+	cwd := t.TempDir()
+	configDir := filepath.Join(cwd, ".engram")
+	if err := os.MkdirAll(configDir, 0755); err != nil {
+		t.Fatalf("create project config directory: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(configDir, "config.json"), []byte(`{"project_name":"Configured-Project","org":"acme-corp"}`), 0644); err != nil {
+		t.Fatalf("write project config: %v", err)
+	}
+	withCwd(t, cwd)
+	withArgs(t, "engram", "save", "resolved-title", "resolved-content")
+
+	stdout, stderr := captureOutput(t, func() { cmdSave(cfg) })
+	if stderr != "" || !strings.Contains(stdout, "Memory saved:") {
+		t.Fatalf("cmdSave output = stdout %q stderr %q", stdout, stderr)
+	}
+
+	s, err := store.New(cfg)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer func() { _ = s.Close() }()
+	observations, err := s.RecentObservations("configured-project", "project", 10)
+	if err != nil || len(observations) != 1 {
+		t.Fatalf("resolved observations = %#v, err=%v", observations, err)
+	}
+	if observations[0].Org == nil || *observations[0].Org != "acme-corp" {
+		t.Fatalf("expected org inherited from config, got %#v", observations[0].Org)
+	}
+}
+
+func TestCmdSaveExplicitOrgFlagBeatsConfig(t *testing.T) {
+	stubExitWithPanic(t)
+	cfg := testConfig(t)
+	cwd := t.TempDir()
+	configDir := filepath.Join(cwd, ".engram")
+	if err := os.MkdirAll(configDir, 0755); err != nil {
+		t.Fatalf("create project config directory: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(configDir, "config.json"), []byte(`{"project_name":"Configured-Project","org":"acme-corp"}`), 0644); err != nil {
+		t.Fatalf("write project config: %v", err)
+	}
+	withCwd(t, cwd)
+	withArgs(t, "engram", "save", "resolved-title", "resolved-content", "--org", "globex-inc")
+
+	stdout, stderr := captureOutput(t, func() { cmdSave(cfg) })
+	if stderr != "" || !strings.Contains(stdout, "Memory saved:") {
+		t.Fatalf("cmdSave output = stdout %q stderr %q", stdout, stderr)
+	}
+
+	s, err := store.New(cfg)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer func() { _ = s.Close() }()
+	observations, err := s.RecentObservations("configured-project", "project", 10)
+	if err != nil || len(observations) != 1 {
+		t.Fatalf("resolved observations = %#v, err=%v", observations, err)
+	}
+	if observations[0].Org == nil || *observations[0].Org != "globex-inc" {
+		t.Fatalf("expected explicit --org to beat config, got %#v", observations[0].Org)
+	}
+}
+
+// TestCmdSaveRejectsInvalidOrgValue mirrors TestCmdSearchRejectsInvalidOrgValue
+// for `engram save --org`.
+func TestCmdSaveRejectsInvalidOrgValue(t *testing.T) {
+	t.Run("--org at end of args errors", func(t *testing.T) {
+		cfg := testConfig(t)
+		withArgs(t, "engram", "save", "a-title", "a-content", "--org")
+		_, stderr, exitCode := captureExitPanic(t, func() { cmdSave(cfg) })
+		if exitCode != 1 || !strings.Contains(stderr, "--org requires a value") {
+			t.Fatalf("exitCode=%d stderr=%q, want exit 1 and a clear --org error", exitCode, stderr)
+		}
+	})
+
+	t.Run("--org followed by another flag errors", func(t *testing.T) {
+		cfg := testConfig(t)
+		withArgs(t, "engram", "save", "a-title", "a-content", "--org", "--scope", "personal")
+		_, stderr, exitCode := captureExitPanic(t, func() { cmdSave(cfg) })
+		if exitCode != 1 || !strings.Contains(stderr, "--org requires a value") {
+			t.Fatalf("exitCode=%d stderr=%q, want exit 1 and a clear --org error", exitCode, stderr)
+		}
+	})
+
+	t.Run("--org with a real value still works", func(t *testing.T) {
+		cfg := testConfig(t)
+		withArgs(t, "engram", "save", "a-title", "a-content", "--org", "acme-corp")
+		_, stderr, exitCode := captureExitPanic(t, func() { cmdSave(cfg) })
+		if exitCode != 0 || strings.Contains(stderr, "--org requires a value") {
+			t.Fatalf("exitCode=%d stderr=%q, want a normal save", exitCode, stderr)
+		}
+	})
+}
+
+func TestCmdSearchFiltersByOrg(t *testing.T) {
+	cfg := testConfig(t)
+
+	withArgs(t, "engram", "save", "acme-title", "acme-content", "--project", "alpha", "--org", "acme-corp")
+	if _, stderr := captureOutput(t, func() { cmdSave(cfg) }); stderr != "" {
+		t.Fatalf("unexpected stderr saving acme observation: %q", stderr)
+	}
+	withArgs(t, "engram", "save", "globex-title", "globex-content", "--project", "alpha", "--org", "globex-inc")
+	if _, stderr := captureOutput(t, func() { cmdSave(cfg) }); stderr != "" {
+		t.Fatalf("unexpected stderr saving globex observation: %q", stderr)
+	}
+
+	withArgs(t, "engram", "search", "content", "--project", "alpha", "--org", "acme-corp", "--limit", "10")
+	stdout, stderr := captureOutput(t, func() { cmdSearch(cfg) })
+	if stderr != "" {
+		t.Fatalf("expected no stderr, got: %q", stderr)
+	}
+	if !strings.Contains(stdout, "acme-title") || strings.Contains(stdout, "globex-title") {
+		t.Fatalf("expected only the acme-corp result, got: %q", stdout)
+	}
+}
+
+// TestCmdSearchRejectsInvalidOrgValue is a regression test: --org at the end
+// of the args, or immediately followed by another flag, was silently
+// consumed as an empty or flag-shaped org instead of erroring, so a typo'd
+// invocation quietly searched with the wrong (or no) org filter.
+func TestCmdSearchRejectsInvalidOrgValue(t *testing.T) {
+	t.Run("--org at end of args errors", func(t *testing.T) {
+		cfg := testConfig(t)
+		withArgs(t, "engram", "search", "content", "--org")
+		_, stderr, exitCode := captureExitPanic(t, func() { cmdSearch(cfg) })
+		if exitCode != 1 || !strings.Contains(stderr, "--org requires a value") {
+			t.Fatalf("exitCode=%d stderr=%q, want exit 1 and a clear --org error", exitCode, stderr)
+		}
+	})
+
+	t.Run("--org followed by another flag errors", func(t *testing.T) {
+		cfg := testConfig(t)
+		withArgs(t, "engram", "search", "content", "--org", "--scope", "personal")
+		_, stderr, exitCode := captureExitPanic(t, func() { cmdSearch(cfg) })
+		if exitCode != 1 || !strings.Contains(stderr, "--org requires a value") {
+			t.Fatalf("exitCode=%d stderr=%q, want exit 1 and a clear --org error", exitCode, stderr)
+		}
+	})
+
+	t.Run("--org with a real value still works", func(t *testing.T) {
+		cfg := testConfig(t)
+		withArgs(t, "engram", "search", "content", "--org", "acme-corp")
+		_, stderr, exitCode := captureExitPanic(t, func() { cmdSearch(cfg) })
+		if exitCode != 0 || strings.Contains(stderr, "--org requires a value") {
+			t.Fatalf("exitCode=%d stderr=%q, want a normal search run", exitCode, stderr)
+		}
+	})
+}
+
+// TestCmdSearchDisplaysOrgInResults is a regression test: search results
+// printed project and scope but never org, so a cross-project search could
+// not tell which org each result belonged to. Non-nil org must render the
+// same way project already does; an untagged result must omit it.
+func TestCmdSearchDisplaysOrgInResults(t *testing.T) {
+	cfg := testConfig(t)
+
+	withArgs(t, "engram", "save", "acme-title", "acme-content", "--project", "alpha", "--org", "acme-corp")
+	if _, stderr := captureOutput(t, func() { cmdSave(cfg) }); stderr != "" {
+		t.Fatalf("unexpected stderr saving acme observation: %q", stderr)
+	}
+	withArgs(t, "engram", "save", "globex-title", "globex-content", "--project", "alpha", "--org", "globex-inc")
+	if _, stderr := captureOutput(t, func() { cmdSave(cfg) }); stderr != "" {
+		t.Fatalf("unexpected stderr saving globex observation: %q", stderr)
+	}
+	withArgs(t, "engram", "save", "untagged-title", "untagged-content", "--project", "alpha")
+	if _, stderr := captureOutput(t, func() { cmdSave(cfg) }); stderr != "" {
+		t.Fatalf("unexpected stderr saving untagged observation: %q", stderr)
+	}
+
+	withArgs(t, "engram", "search", "content", "--project", "alpha", "--limit", "10")
+	stdout, stderr := captureOutput(t, func() { cmdSearch(cfg) })
+	if stderr != "" {
+		t.Fatalf("expected no stderr, got: %q", stderr)
+	}
+	if !strings.Contains(stdout, "| org: acme-corp") {
+		t.Fatalf("expected acme-corp org label in results, got: %q", stdout)
+	}
+	if !strings.Contains(stdout, "| org: globex-inc") {
+		t.Fatalf("expected globex-inc org label in results, got: %q", stdout)
+	}
+	if got := strings.Count(stdout, "| org:"); got != 2 {
+		t.Fatalf("expected exactly 2 org labels (untagged result must omit org), got %d in: %q", got, stdout)
+	}
+}
+
+func TestCmdProjectsListFiltersByOrg(t *testing.T) {
+	cfg := testConfig(t)
+
+	withArgs(t, "engram", "save", "acme-title", "acme-content", "--project", "acme-project", "--org", "acme-corp")
+	if _, stderr := captureOutput(t, func() { cmdSave(cfg) }); stderr != "" {
+		t.Fatalf("unexpected stderr saving acme observation: %q", stderr)
+	}
+	withArgs(t, "engram", "save", "globex-title", "globex-content", "--project", "globex-project", "--org", "globex-inc")
+	if _, stderr := captureOutput(t, func() { cmdSave(cfg) }); stderr != "" {
+		t.Fatalf("unexpected stderr saving globex observation: %q", stderr)
+	}
+
+	withArgs(t, "engram", "projects", "list", "--org", "acme-corp")
+	stdout, stderr := captureOutput(t, func() { cmdProjectsList(cfg) })
+	if stderr != "" {
+		t.Fatalf("expected no stderr, got: %q", stderr)
+	}
+	if !strings.Contains(stdout, "Projects (1) — org: acme-corp") {
+		t.Fatalf("expected org-scoped header, got: %q", stdout)
+	}
+	if !strings.Contains(stdout, "acme-project") || strings.Contains(stdout, "globex-project") {
+		t.Fatalf("expected only acme-project in org-filtered listing, got: %q", stdout)
+	}
+}
+
+// TestCmdProjectsListRejectsInvalidOrgValue mirrors
+// TestCmdSearchRejectsInvalidOrgValue for `engram projects list --org`.
+func TestCmdProjectsListRejectsInvalidOrgValue(t *testing.T) {
+	t.Run("--org at end of args errors", func(t *testing.T) {
+		cfg := testConfig(t)
+		withArgs(t, "engram", "projects", "list", "--org")
+		_, stderr, exitCode := captureExitPanic(t, func() { cmdProjectsList(cfg) })
+		if exitCode != 1 || !strings.Contains(stderr, "--org requires a value") {
+			t.Fatalf("exitCode=%d stderr=%q, want exit 1 and a clear --org error", exitCode, stderr)
+		}
+	})
+
+	t.Run("--org followed by another flag errors", func(t *testing.T) {
+		cfg := testConfig(t)
+		withArgs(t, "engram", "projects", "list", "--org", "--all")
+		_, stderr, exitCode := captureExitPanic(t, func() { cmdProjectsList(cfg) })
+		if exitCode != 1 || !strings.Contains(stderr, "--org requires a value") {
+			t.Fatalf("exitCode=%d stderr=%q, want exit 1 and a clear --org error", exitCode, stderr)
+		}
+	})
+
+	t.Run("--org with a real value still works", func(t *testing.T) {
+		cfg := testConfig(t)
+		withArgs(t, "engram", "projects", "list", "--org", "acme-corp")
+		_, stderr, exitCode := captureExitPanic(t, func() { cmdProjectsList(cfg) })
+		if exitCode != 0 || strings.Contains(stderr, "--org requires a value") {
+			t.Fatalf("exitCode=%d stderr=%q, want a normal listing run", exitCode, stderr)
+		}
+	})
+}
+
 func TestCmdSaveUsesDetectionSeamAndPrintsNormalizationWarning(t *testing.T) {
 	stubExitWithPanic(t)
 	cfg := testConfig(t)
@@ -1273,6 +1575,7 @@ func TestCmdSyncStatusExportAndImport(t *testing.T) {
 }
 
 func TestCmdSyncDefaultProjectNoData(t *testing.T) {
+	t.Setenv(project.EnvProjectOverride, "")
 	fixtureParent := t.TempDir()
 	t.Setenv("GIT_CEILING_DIRECTORIES", fixtureParent)
 	workDir := filepath.Join(fixtureParent, "repo-name")
@@ -1870,13 +2173,15 @@ func TestProjectsMergeRejectsInvalidPairsWithoutMutation(t *testing.T) {
 			cfg := testConfig(t)
 			mustSeedObservation(t, cfg, "invalid-session", "acmeapi", "note", "invalid-note", "content", "project")
 			oldExit := exitFunc
-			exitFunc = func(code int) { panic("exit") }
+			exitFunc = func(code int) { panic(exitCode(code)) }
 			t.Cleanup(func() { exitFunc = oldExit })
 			for _, mode := range []string{"--dry-run", "--apply"} {
 				withArgs(t, "engram", "projects", "merge", "--from", tc.from, "--to", tc.to, mode)
-				_, stderr, recovered := captureOutputAndRecover(t, func() { cmdProjects(cfg) })
-				if recovered == nil || !strings.Contains(stderr, "distinct separator variant") {
-					t.Fatalf("%s: stderr=%q panic=%v", mode, stderr, recovered)
+				stdout, stderr, recovered := captureOutputAndRecover(t, func() { cmdProjects(cfg) })
+				canonical, _ := store.NormalizeProject(tc.to)
+				want := fmt.Sprintf("engram: source project %q must be a distinct legacy case, separator or Unicode normalization variant of canonical project %q\n", tc.from, canonical)
+				if recovered != exitCode(1) || stdout != "" || stderr != want {
+					t.Fatalf("%s: stdout=%q stderr=%q exit=%v", mode, stdout, stderr, recovered)
 				}
 				s, err := store.New(cfg)
 				if err != nil {
@@ -2399,7 +2704,7 @@ func TestCmdProjectsPrunePathsOnlyDryRun(t *testing.T) {
 		t.Fatalf("store.New: %v", err)
 	}
 	defer s.Close()
-	stats, err := s.ListProjectsWithStats()
+	stats, err := s.ListProjectsWithStats("")
 	if err != nil {
 		t.Fatalf("ListProjectsWithStats: %v", err)
 	}
@@ -2451,7 +2756,7 @@ func TestCmdProjectsPrunePathsOnly(t *testing.T) {
 			t.Fatalf("pruned session %q still exists", sessionID)
 		}
 	}
-	stats, err := s.ListProjectsWithStats()
+	stats, err := s.ListProjectsWithStats("")
 	if err != nil {
 		t.Fatalf("ListProjectsWithStats: %v", err)
 	}
@@ -2591,6 +2896,7 @@ func TestGroupSimilarProjectsUsesNormalizationEquivalenceAndNormalizedCanonical(
 		{Name: "engram", ObservationCount: 1, Directories: []string{"/shared"}},
 		{Name: "ENGRAM", ObservationCount: 1, Directories: []string{"/shared"}},
 		{Name: "engram-memory", ObservationCount: 100, Directories: []string{"/shared"}},
+		{Name: "engram memory", ObservationCount: 100, Directories: []string{"/shared"}},
 	})
 
 	if len(groups) != 1 {
@@ -3147,7 +3453,7 @@ func TestObsidianExportMissingVault(t *testing.T) {
 
 // TestObsidianExportCallsInjectedExporter verifies that when --vault is provided,
 // the injected newObsidianExporter is called with the correct config
-// (REQ-EXPORT-01: happy path with all flags).
+// (REQ-EXPORT-01: happy path with supported flags).
 func TestObsidianExportCallsInjectedExporter(t *testing.T) {
 	cfg := testConfig(t)
 	vaultDir := t.TempDir()
@@ -3168,7 +3474,6 @@ func TestObsidianExportCallsInjectedExporter(t *testing.T) {
 	withArgs(t, "engram", "obsidian-export",
 		"--vault", vaultDir,
 		"--project", "eng",
-		"--limit", "50",
 		"--since", "2026-01-01",
 	)
 
@@ -3183,8 +3488,8 @@ func TestObsidianExportCallsInjectedExporter(t *testing.T) {
 	if capturedCfg.Project != "eng" {
 		t.Fatalf("expected Project=%q, got %q", "eng", capturedCfg.Project)
 	}
-	if capturedCfg.Limit != 50 {
-		t.Fatalf("expected Limit=50, got %d", capturedCfg.Limit)
+	if capturedCfg.Limit != 0 {
+		t.Fatalf("expected unlimited export (Limit=0), got %d", capturedCfg.Limit)
 	}
 	if capturedCfg.Since.IsZero() {
 		t.Fatalf("expected Since to be set from --since 2026-01-01, got zero")
@@ -3278,6 +3583,52 @@ func TestObsidianExportInHelpText(t *testing.T) {
 	}
 }
 
+// TestDoctorHelpNamesRepairSubcommand guards the top-level help against the
+// #1940 gap: `doctor` itself is read-only, but `engram doctor repair --apply`
+// writes, and a help line that lists only the flags of the base command hides a
+// mutating subcommand behind a "read-only" description.
+func TestDoctorHelpNamesRepairSubcommand(t *testing.T) {
+	stdout, _ := captureOutput(t, func() { printUsage() })
+
+	lines := strings.Split(stdout, "\n")
+	start := -1
+	for i, line := range lines {
+		if strings.HasPrefix(line, "  doctor ") {
+			start = i
+			break
+		}
+	}
+	if start == -1 {
+		t.Fatalf("expected a 'doctor' line in help text, got: %q", stdout)
+	}
+
+	// Continuation lines of an entry are indented to the description column;
+	// the next entry starts at the two-space command column and ends the block.
+	var block strings.Builder
+	block.WriteString(lines[start] + "\n")
+	for _, line := range lines[start+1:] {
+		if !strings.HasPrefix(line, "                     ") {
+			break
+		}
+		block.WriteString(line + "\n")
+	}
+
+	blockText := block.String()
+	for _, want := range []string{
+		"Run read-only operational diagnostics [--json] [--project P] [--check CODE]",
+		"repair --project P --check CODE (--plan|--dry-run|--apply)",
+		"repair mutates state: only --apply writes.",
+	} {
+		if !strings.Contains(blockText, want) {
+			t.Fatalf("expected doctor help block to mention %q, got: %q", want, blockText)
+		}
+	}
+	if strings.Contains(blockText, "default --dry-run") ||
+		strings.Contains(blockText, "default: --dry-run") {
+		t.Fatalf("doctor help must not advertise a default mode for all repair checks: %q", blockText)
+	}
+}
+
 // ─── obsidian-export Phase 4 tests (graph-config, watch, interval) ───────────
 
 // captureExitPanic is a helper that runs fn inside a panic-recovering wrapper,
@@ -3330,6 +3681,41 @@ func TestObsidianExportGraphConfigInvalid(t *testing.T) {
 	if !strings.Contains(stderr, "graph-config") {
 		t.Fatalf("expected 'graph-config' in stderr, got: %q", stderr)
 	}
+}
+
+// TestObsidianExportRejectsInvalidOrgValue mirrors
+// TestCmdSearchRejectsInvalidOrgValue for `engram obsidian-export --org`.
+func TestObsidianExportRejectsInvalidOrgValue(t *testing.T) {
+	t.Run("--org at end of args errors", func(t *testing.T) {
+		cfg := testConfig(t)
+		vaultDir := t.TempDir()
+		withArgs(t, "engram", "obsidian-export", "--vault", vaultDir, "--org")
+		_, stderr, code := captureExitPanic(t, func() { cmdObsidianExport(cfg) })
+		if code != 1 || !strings.Contains(stderr, "--org requires a value") {
+			t.Fatalf("exitCode=%d stderr=%q, want exit 1 and a clear --org error", code, stderr)
+		}
+	})
+
+	t.Run("--org followed by another flag errors", func(t *testing.T) {
+		cfg := testConfig(t)
+		vaultDir := t.TempDir()
+		withArgs(t, "engram", "obsidian-export", "--vault", vaultDir, "--org", "--all")
+		_, stderr, code := captureExitPanic(t, func() { cmdObsidianExport(cfg) })
+		if code != 1 || !strings.Contains(stderr, "--org requires a value") {
+			t.Fatalf("exitCode=%d stderr=%q, want exit 1 and a clear --org error", code, stderr)
+		}
+	})
+
+	t.Run("--org with a real value still works", func(t *testing.T) {
+		cfg := testConfig(t)
+		vaultDir := t.TempDir()
+		mustSeedObservation(t, cfg, "obsidian-org-flag", "obsidian-org-flag", "bugfix", "Org flag export", "content", "project")
+		withArgs(t, "engram", "obsidian-export", "--vault", vaultDir, "--project", "obsidian-org-flag", "--org", "acme-corp")
+		_, stderr, code := captureExitPanic(t, func() { cmdObsidianExport(cfg) })
+		if code != 0 || strings.Contains(stderr, "--org requires a value") {
+			t.Fatalf("exitCode=%d stderr=%q, want a normal export run", code, stderr)
+		}
+	})
 }
 
 // TestObsidianExportGraphConfigDefaultsToPreserve verifies that when --graph-config

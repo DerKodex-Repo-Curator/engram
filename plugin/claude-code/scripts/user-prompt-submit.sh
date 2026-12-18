@@ -15,6 +15,13 @@
 #
 # MUST exit 0 always and output valid JSON — otherwise Claude Code blocks the message.
 
+# Under Pi (PI_CODING_AGENT non-empty) every hook is a silent no-op; this script checks it before the
+# Windows fast path below, which runs before _helpers.sh is sourced.
+if [ -n "${PI_CODING_AGENT:-}" ]; then
+  [ -t 0 ] || while IFS= read -r _engram_pi_line; do :; done 2>/dev/null
+  exit 0
+fi
+
 ENGRAM_HOOK_MAX_TIME="${ENGRAM_HOOK_MAX_TIME:-0.2}"
 
 # Windows Git Bash/MSYS2 can fail while forking helper processes under
@@ -37,6 +44,14 @@ set_json_string_value() {
   if [[ "$json" =~ $pattern ]]; then
     JSON_VALUE="${BASH_REMATCH[1]}"
   fi
+}
+
+# Bash 3.2 may sign-extend a quoted byte in printf's numeric conversions.
+# These scanners use LC_ALL=C: normalize to 0..255 before classifying/encoding.
+byte_value_without_jq() {
+  local LC_ALL=C
+  printf -v JSON_VALUE '%d' "'$1"
+  JSON_VALUE=$(( JSON_VALUE & 255 ))
 }
 
 session_state_key_part() {
@@ -69,7 +84,11 @@ session_state_key_part() {
 # installs. ToolSearch select: returns whichever names exist and silently
 # ignores the rest, so one list covers both install modes (issue #534).
 print_toolsearch_message() {
-  printf '%s\n' '{"hookSpecificOutput":{"hookEventName":"UserPromptSubmit","additionalContext":"CRITICAL FIRST ACTION - Execute this ToolSearch NOW before responding to the user:\nselect:mcp__plugin_engram_engram__mem_save,mcp__plugin_engram_engram__mem_search,mcp__plugin_engram_engram__mem_context,mcp__plugin_engram_engram__mem_session_summary,mcp__plugin_engram_engram__mem_session_start,mcp__plugin_engram_engram__mem_session_end,mcp__plugin_engram_engram__mem_get_observation,mcp__plugin_engram_engram__mem_suggest_topic_key,mcp__plugin_engram_engram__mem_capture_passive,mcp__plugin_engram_engram__mem_save_prompt,mcp__plugin_engram_engram__mem_update,mcp__plugin_engram_engram__mem_current_project,mcp__plugin_engram_engram__mem_judge,mcp__plugin_engram_engram__mem_doctor,mcp__plugin_engram_engram__mem_review,mcp__plugin_engram_engram__mem_pin,mcp__plugin_engram_engram__mem_unpin,mcp__engram__mem_save,mcp__engram__mem_search,mcp__engram__mem_context,mcp__engram__mem_session_summary,mcp__engram__mem_session_start,mcp__engram__mem_session_end,mcp__engram__mem_get_observation,mcp__engram__mem_suggest_topic_key,mcp__engram__mem_capture_passive,mcp__engram__mem_save_prompt,mcp__engram__mem_update,mcp__engram__mem_current_project,mcp__engram__mem_judge,mcp__engram__mem_doctor,mcp__engram__mem_review,mcp__engram__mem_pin,mcp__engram__mem_unpin\n\nAfter loading tools, call mem_context to check for prior session history before responding."}}'
+  if [ "${ENGRAM_PROFILE:-}" = core ]; then
+    printf '%s\n' '{"hookSpecificOutput":{"hookEventName":"UserPromptSubmit","additionalContext":"Engram core is active. Use mem_context only when prior context is missing or insufficient. Discover individual tools as needed."}}'
+    return
+  fi
+  printf '%s\n' '{"hookSpecificOutput":{"hookEventName":"UserPromptSubmit","additionalContext":"CRITICAL FIRST ACTION - Execute this ToolSearch NOW before responding to the user:\nselect:mcp__plugin_engram_engram__mem_save,mcp__plugin_engram_engram__mem_search,mcp__plugin_engram_engram__mem_context,mcp__plugin_engram_engram__mem_session_summary,mcp__plugin_engram_engram__mem_session_start,mcp__plugin_engram_engram__mem_session_end,mcp__plugin_engram_engram__mem_get_observation,mcp__plugin_engram_engram__mem_suggest_topic_key,mcp__plugin_engram_engram__mem_capture_passive,mcp__plugin_engram_engram__mem_save_prompt,mcp__plugin_engram_engram__mem_update,mcp__plugin_engram_engram__mem_current_project,mcp__plugin_engram_engram__mem_judge,mcp__plugin_engram_engram__mem_doctor,mcp__plugin_engram_engram__mem_review,mcp__plugin_engram_engram__mem_pin,mcp__plugin_engram_engram__mem_unpin,mcp__engram__mem_save,mcp__engram__mem_search,mcp__engram__mem_context,mcp__engram__mem_session_summary,mcp__engram__mem_session_start,mcp__engram__mem_session_end,mcp__engram__mem_get_observation,mcp__engram__mem_suggest_topic_key,mcp__engram__mem_capture_passive,mcp__engram__mem_save_prompt,mcp__engram__mem_update,mcp__engram__mem_current_project,mcp__engram__mem_judge,mcp__engram__mem_doctor,mcp__engram__mem_review,mcp__engram__mem_pin,mcp__engram__mem_unpin\n\nAfter loading tools, use usable prior-session context already provided by SessionStart. Only call mem_context before responding if no prior-session context was provided or it is not useful."}}'
 }
 
 json_string_value_without_jq() {
@@ -155,7 +174,8 @@ json_parse_string_without_jq() {
         esac
         ;;
       *)
-        [ "$(printf '%d' "'$char")" -ge 32 ] || return 1
+        byte_value_without_jq "$char"
+        [ "$JSON_VALUE" -ge 32 ] || return 1
         JSON_PARSE_INDEX=$(( JSON_PARSE_INDEX + 1 ))
         ;;
     esac
@@ -272,21 +292,25 @@ json_escape_without_jq() {
       $'\r') value+='\r' ;;
       $'\t') value+='\t' ;;
       *)
-        printf -v byte '%d' "'$char"
+        byte_value_without_jq "$char"
+        byte="$JSON_VALUE"
         if [ "$byte" -ge 1 ] && [ "$byte" -le 31 ]; then
           printf -v escaped '\\u%04x' "$byte"
           value+="$escaped"
         elif [ "$byte" -ge 128 ]; then
           codepoint=""
           if [ "$byte" -ge 194 ] && [ "$byte" -le 223 ] && [ "$(( i + 1 ))" -lt "${#raw}" ]; then
-            printf -v byte2 '%d' "'${raw:i+1:1}"
+            byte_value_without_jq "${raw:i+1:1}"
+            byte2="$JSON_VALUE"
             if [ "$byte2" -ge 128 ] && [ "$byte2" -le 191 ]; then
               codepoint=$(( ((byte & 31) << 6) | (byte2 & 63) ))
               i=$(( i + 1 ))
             fi
           elif [ "$byte" -ge 224 ] && [ "$byte" -le 239 ] && [ "$(( i + 2 ))" -lt "${#raw}" ]; then
-            printf -v byte2 '%d' "'${raw:i+1:1}"
-            printf -v byte3 '%d' "'${raw:i+2:1}"
+            byte_value_without_jq "${raw:i+1:1}"
+            byte2="$JSON_VALUE"
+            byte_value_without_jq "${raw:i+2:1}"
+            byte3="$JSON_VALUE"
             if [ "$byte2" -ge 128 ] && [ "$byte2" -le 191 ] && [ "$byte3" -ge 128 ] && [ "$byte3" -le 191 ]; then
               codepoint=$(( ((byte & 15) << 12) | ((byte2 & 63) << 6) | (byte3 & 63) ))
               if [ "$codepoint" -ge 2048 ] && { [ "$codepoint" -lt 55296 ] || [ "$codepoint" -gt 57343 ]; }; then
@@ -296,9 +320,12 @@ json_escape_without_jq() {
               fi
             fi
           elif [ "$byte" -ge 240 ] && [ "$byte" -le 244 ] && [ "$(( i + 3 ))" -lt "${#raw}" ]; then
-            printf -v byte2 '%d' "'${raw:i+1:1}"
-            printf -v byte3 '%d' "'${raw:i+2:1}"
-            printf -v byte4 '%d' "'${raw:i+3:1}"
+            byte_value_without_jq "${raw:i+1:1}"
+            byte2="$JSON_VALUE"
+            byte_value_without_jq "${raw:i+2:1}"
+            byte3="$JSON_VALUE"
+            byte_value_without_jq "${raw:i+3:1}"
+            byte4="$JSON_VALUE"
             if [ "$byte2" -ge 128 ] && [ "$byte2" -le 191 ] && [ "$byte3" -ge 128 ] && [ "$byte3" -le 191 ] && [ "$byte4" -ge 128 ] && [ "$byte4" -le 191 ]; then
               codepoint=$(( ((byte & 7) << 18) | ((byte2 & 63) << 12) | ((byte3 & 63) << 6) | (byte4 & 63) ))
               if [ "$codepoint" -ge 65536 ] && [ "$codepoint" -le 1114111 ]; then
@@ -337,7 +364,8 @@ url_encode_without_jq() {
     case "$char" in
       [a-zA-Z0-9.~_-]) value+="$char" ;;
       *)
-        printf -v byte '%02X' "'$char"
+        byte_value_without_jq "$char"
+        printf -v byte '%02X' "$JSON_VALUE"
         value+="%${byte}"
         ;;
     esac
@@ -563,8 +591,9 @@ if is_windows_bash && [ "${ENGRAM_CLAUDE_WINDOWS_BASH_SAFE_MODE:-auto}" != "0" ]
   STATE_FILE="${STATE_DIR}/${SESSION_KEY}"
 
   if [ ! -f "$STATE_FILE" ]; then
-    : > "$STATE_FILE" 2>/dev/null || true
-    print_toolsearch_message
+    if print_toolsearch_message; then
+      : > "$STATE_FILE" 2>/dev/null || true
+    fi
     exit 0
   fi
 

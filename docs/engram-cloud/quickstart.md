@@ -43,7 +43,11 @@ engram sync --cloud --status --project smoke-project
 ### 5) Verify browser dashboard
 
 Open:
-- `http://127.0.0.1:18080/dashboard`
+- `http://127.0.0.1:18080/` — redirects to `/dashboard/` with HTTP 302.
+- `http://127.0.0.1:18080/dashboard` — direct dashboard entrypoint.
+
+In authenticated deployments, an unauthenticated browser is then redirected to
+`/dashboard/login`. Unknown paths still return HTTP 404.
 
 In compose smoke mode, `/dashboard/login` redirects to `/dashboard/` (no bearer login needed).
 
@@ -165,6 +169,28 @@ ENGRAM_CLOUD_MAX_PUSH_BYTES=8388608
 ENGRAM_PORT=18080
 ```
 
+### PostgreSQL credentials
+
+For a fresh PostgreSQL volume, `POSTGRES_USER`, `POSTGRES_PASSWORD`, and
+`POSTGRES_DB` initialize the database. `ENGRAM_DATABASE_URL` must connect to that
+same user and database with the same password. Changing the initialization values
+in `.env` does not change credentials in an already-initialized PostgreSQL volume.
+
+Keep the password literal in `POSTGRES_PASSWORD`. In `ENGRAM_DATABASE_URL`,
+percent-encode reserved characters in the password component, not the entire URL.
+For example, the synthetic password `example@pass:word/` becomes
+`example%40pass%3Aword%2F` in the URL (do not use this example password):
+
+```dotenv
+POSTGRES_PASSWORD=example@pass:word/
+ENGRAM_DATABASE_URL=postgres://engram:example%40pass%3Aword%2F@postgres:5432/engram_cloud?sslmode=disable
+```
+
+A successful PostgreSQL `pg_isready` healthcheck does not verify Engram's runtime
+credentials or database target. Engram checks its actual connection during cloud
+startup using `cloudstore.New` and `PingContext`; a readiness check alone does not
+prove that connection will succeed.
+
 Notes:
 - Keep `.env` on the server only. Do not commit it.
 - `ENGRAM_CLOUD_TOKEN` is the bearer token clients use for authenticated sync.
@@ -191,6 +217,8 @@ engram cloud bootstrap admin --username alice \
 **Managed-token last use:** last use records successful managed bearer-token authentication, including dashboard login, not activity in an existing browser cookie session. Authentication fails closed if usage cannot be persisted. Once a token has authenticated successfully, `recover-token --revoke-existing` cannot replace it; use normal token management instead. Legacy credentials and existing cookie-session behavior are unchanged.
 
 **Runtime authentication:** set `ENGRAM_CLOUD_TOKEN_PEPPER` (the same secret used at token-issuance time) on the `engram cloud serve` process to enable managed-token authentication — `engram cloud serve` then checks the legacy `ENGRAM_CLOUD_TOKEN`/`ENGRAM_CLOUD_ADMIN` credentials first and resolves other bearer tokens through managed storage, on every `/sync/*`, `/admin/*`, and dashboard-login request. If `ENGRAM_CLOUD_TOKEN_PEPPER` is not set, the server still starts normally and continues to authenticate only via the legacy env-token credentials. Full details: [DOCS.md — Managed users, tokens, and CLI bootstrap](../../DOCS.md#managed-users-tokens-and-cli-bootstrap).
+
+Managed admins can open **Authenticated submissions** from **Contributors**. The view groups chunks by the account that submitted them and counts only projects the viewer can access. The **Chunk authors** view and manifests show the credited author, including the original author of imported chunks. Chunks without a recorded managed submitter appear only in the author view.
 
 ---
 

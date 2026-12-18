@@ -122,21 +122,26 @@ func cmdDoctor(cfg store.Config) {
 }
 
 func printDoctorUsage() {
+	_, _ = fmt.Fprintln(os.Stdout, doctorHostSessionUsage)
+	_, _ = fmt.Fprintln(os.Stdout, "note: project mismatch evidence includes local aliases; repair rereads aliases to veto contradictory moves.")
 	_, _ = fmt.Fprintln(os.Stdout, discardPromptUsage)
 	fmt.Fprintln(os.Stdout, "usage: engram doctor [--json] [--project PROJECT] [--check CODE]")
 	fmt.Fprintln(os.Stdout, "       engram doctor repair --project PROJECT --check CODE (--plan|--dry-run|--apply)")
 	fmt.Fprintln(os.Stdout, "       engram doctor repair [--project PROJECT] --check "+diagnostic.CheckSyncMutationRequiredFields+" [--plan|--dry-run|--apply] (default: --dry-run)")
 	_, _ = fmt.Fprintln(os.Stdout, "       engram doctor repair --project PROJECT --check invalid_session_identity --replacement-id ID [--source-id SOURCE] (--plan|--dry-run|--apply)")
 	_, _ = fmt.Fprintln(os.Stdout, "note: --project is required for every repair check except "+diagnostic.CheckSyncMutationRequiredFields+", where it optionally scopes title repair, supersession, quarantine, and source-title repair, and "+diagnostic.CheckOrphanedPendingRelations+", which spans all projects because both-endpoints-absent relations belong to no project.")
+	_, _ = fmt.Fprintln(os.Stdout, "note: source_unrepairable lists source fields requiring manual investigation; repair cannot reconstruct missing type or content.")
 	fmt.Fprintln(os.Stdout, "checks: "+strings.Join(diagnostic.RegisteredCodes(), ", "))
 	_, _ = fmt.Fprintln(os.Stdout, "diagnostic-only checks with no repair: "+strings.Join(diagnosticOnlyCheckCodes(), ", "))
 }
 
 func printDoctorRepairUsage() {
+	_, _ = fmt.Fprintln(os.Stdout, "note: project aliases veto contradictory reclassification; aliases never authorize historical moves.")
 	_, _ = fmt.Fprintln(os.Stdout, "usage: engram doctor repair --project PROJECT --check CODE (--plan|--dry-run|--apply)")
 	_, _ = fmt.Fprintln(os.Stdout, "       engram doctor repair [--project PROJECT] --check "+diagnostic.CheckSyncMutationRequiredFields+" [--plan|--dry-run|--apply] (default: --dry-run)")
 	_, _ = fmt.Fprintln(os.Stdout, "       engram doctor repair --project PROJECT --check invalid_session_identity --replacement-id ID [--source-id SOURCE] (--plan|--dry-run|--apply)")
 	_, _ = fmt.Fprintln(os.Stdout, "note: --project is required for every repair check except "+diagnostic.CheckSyncMutationRequiredFields+", where it optionally scopes title repair, supersession, quarantine, and source-title repair, and "+diagnostic.CheckOrphanedPendingRelations+", which spans all projects because both-endpoints-absent relations belong to no project.")
+	_, _ = fmt.Fprintln(os.Stdout, "note: source_unrepairable lists source fields requiring manual investigation; repair cannot reconstruct missing type or content.")
 	_, _ = fmt.Fprintln(os.Stdout, "repairable checks: "+strings.Join(diagnostic.RepairableCodes(), ", "))
 	_, _ = fmt.Fprintln(os.Stdout, "diagnostic-only checks with no repair: "+strings.Join(diagnosticOnlyCheckCodes(), ", "))
 }
@@ -158,96 +163,18 @@ func diagnosticOnlyCheckCodes() []string {
 }
 
 func cmdDoctorRepair(cfg store.Config) {
-	project := ""
-	check := ""
-	mode := diagnostic.RepairMode("")
-	modeCount := 0
-	replacementID := ""
-	sourceID := ""
-	sourceSelected := false
-	identityFlags := false
-	replacementSelected := false
-	for i := 3; i < len(os.Args); i++ {
-		switch os.Args[i] {
-		case "--replacement-id", "--source-id":
-			if i+1 >= len(os.Args) {
-				failDoctorRepair(os.Args[i] + " requires a value")
-				return
-			}
-			identityFlags = true
-			if os.Args[i] == "--replacement-id" {
-				replacementSelected = true
-				replacementID = os.Args[i+1]
-			} else {
-				sourceID = os.Args[i+1]
-				sourceSelected = true
-			}
-			i++
-		case "--project":
-			if i+1 >= len(os.Args) {
-				failDoctorRepair("--project requires a value")
-				return
-			}
-			project = os.Args[i+1]
-			i++
-		case "--check":
-			if i+1 >= len(os.Args) {
-				failDoctorRepair("--check requires a value")
-				return
-			}
-			check = os.Args[i+1]
-			i++
-		case "--plan":
-			mode = diagnostic.RepairModePlan
-			modeCount++
-		case "--dry-run":
-			mode = diagnostic.RepairModeDryRun
-			modeCount++
-		case "--apply":
-			mode = diagnostic.RepairModeApply
-			modeCount++
-		case "--help", "-h", "help":
-			printDoctorRepairUsage()
-			return
-		default:
-			failDoctorRepair(fmt.Sprintf("unknown doctor repair argument %q", os.Args[i]))
-			return
-		}
-	}
-
-	project, _ = store.NormalizeProject(project)
-	project = strings.TrimSpace(project)
-	check = strings.TrimSpace(check)
-	if project == "" && check != diagnostic.CheckSyncMutationRequiredFields && check != diagnostic.CheckOrphanedPendingRelations {
-		failDoctorRepair("--project is required")
+	options, err := parseDoctorRepairArgs(os.Args[min(3, len(os.Args)):])
+	if err != nil {
+		failDoctorRepair(err.Error())
 		return
 	}
-	if check == "" {
-		failDoctorRepair("--check is required")
+	if options.help {
+		printDoctorRepairUsage()
 		return
 	}
-	if modeCount == 0 && check == diagnostic.CheckSyncMutationRequiredFields {
-		mode = diagnostic.RepairModeDryRun
-	} else if modeCount != 1 {
-		failDoctorRepair("exactly one of --plan, --dry-run, or --apply is required")
-		return
-	}
-	if identityFlags && check != diagnostic.CheckInvalidSessionIdentity {
-		failDoctorRepair("identity flags require --check invalid_session_identity")
-		return
-	}
-	if sourceSelected && !replacementSelected {
-		failDoctorRepair("--source-id requires --replacement-id")
-		return
-	}
-	if !diagnostic.IsRepairableCode(check) {
-		if _, err := diagnostic.DefaultRegistry().Lookup(check); err == nil {
-			failDoctorRepair(check + " is a diagnostic-only check with no repair; run engram doctor --check " + check)
-			return
-		}
-		failDoctorRepair("unsupported repair check " + check)
-		return
-	}
+	project, check, mode := options.project, options.check, options.mode
+	sourceID, replacementID := options.sourceID, options.replacementID
+	sourceSelected, replacementSelected := options.sourceSelected, options.replacementSelected
 
 	s, err := storeNew(cfg)
 	if err != nil {
@@ -256,61 +183,12 @@ func cmdDoctorRepair(cfg store.Config) {
 	}
 	defer s.Close()
 	if check == diagnostic.CheckSyncMutationRequiredFields {
-		directoryRepairs, err := s.RepairPendingSessionDirectories(project, mode == diagnostic.RepairModeApply)
+		result, err := diagnostic.RepairSyncMutationRequiredFields(s, project, mode)
 		if err != nil {
 			failDoctorRepair(err.Error())
 			return
 		}
-		repairs, err := s.RepairObservationMutationTitles(project, mode == diagnostic.RepairModeApply)
-		if err != nil {
-			failDoctorRepair(err.Error())
-			return
-		}
-		superseded, err := s.SupersedeUnenrolledLegacyMutations(store.DefaultSyncTargetKey, project, mode == diagnostic.RepairModeApply)
-		if err != nil {
-			failDoctorRepair(err.Error())
-			return
-		}
-		report, err := s.QuarantineIrreparableSyncMutations(store.DefaultSyncTargetKey, project, mode == diagnostic.RepairModeApply)
-		if err != nil {
-			failDoctorRepair(err.Error())
-			return
-		}
-		if mode != diagnostic.RepairModeApply {
-			handledSeqs := make(map[int64]struct{}, len(repairs.Actions)+len(superseded.Actions)+len(directoryRepairs))
-			for _, action := range directoryRepairs {
-				handledSeqs[action.Seq] = struct{}{}
-			}
-			for _, action := range repairs.Actions {
-				handledSeqs[action.Seq] = struct{}{}
-			}
-			for _, action := range superseded.Actions {
-				handledSeqs[action.Seq] = struct{}{}
-			}
-			remaining := report.Actions[:0]
-			for _, action := range report.Actions {
-				if _, handled := handledSeqs[action.Seq]; !handled {
-					remaining = append(remaining, action)
-				}
-			}
-			report.Actions = remaining
-		}
-		sourceRepairs, err := s.RepairObservationSourceTitles(project, mode == diagnostic.RepairModeApply)
-		if err != nil {
-			failDoctorRepair(err.Error())
-			return
-		}
-		if mode == diagnostic.RepairModeApply {
-			report.Applied = len(directoryRepairs) > 0 || len(repairs.Actions) > 0 || len(report.Actions) > 0 || len(superseded.Actions) > 0 || len(sourceRepairs.Actions) > 0
-		}
-		writeDoctorRepairJSON(struct {
-			store.SyncMutationQuarantineReport
-			DirectoryRepairs       []store.SyncMutationDirectoryRepairAction  `json:"directory_repairs"`
-			Repairs                []store.SyncMutationTitleRepairAction      `json:"repairs"`
-			Superseded             []store.SyncMutationSupersedeAction        `json:"superseded"`
-			SourceRepairs          []store.ObservationSourceTitleRepairAction `json:"source_repairs"`
-			SourceRepairBackupPath string                                     `json:"source_repair_backup_path,omitempty"`
-		}{report, directoryRepairs, repairs.Actions, superseded.Actions, sourceRepairs.Actions, sourceRepairs.BackupPath})
+		writeDoctorSyncMutationRepairJSON(result)
 		return
 	}
 
@@ -505,4 +383,17 @@ func renderDoctorText(report diagnostic.Report) {
 			}
 		}
 	}
+}
+
+func writeDoctorSyncMutationRepairJSON(result diagnostic.SyncMutationRepairResult) {
+	writeDoctorRepairJSON(struct {
+		store.SyncMutationQuarantineReport
+		ProjectRepairs         []store.SyncMutationProjectRepairAction    `json:"project_repairs"`
+		DirectoryRepairs       []store.SyncMutationDirectoryRepairAction  `json:"directory_repairs"`
+		Repairs                []store.SyncMutationTitleRepairAction      `json:"repairs"`
+		Superseded             []store.SyncMutationSupersedeAction        `json:"superseded"`
+		SourceRepairs          []store.ObservationSourceTitleRepairAction `json:"source_repairs"`
+		SourceRepairBackupPath string                                     `json:"source_repair_backup_path,omitempty"`
+		SourceUnrepairable     []store.ObservationSourceUnrepairable      `json:"source_unrepairable"`
+	}{result.Quarantine, result.ProjectRepairs, result.DirectoryRepairs, result.Repairs, result.Superseded, result.SourceRepairs, result.SourceRepairBackupPath, result.SourceUnrepairable})
 }

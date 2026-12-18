@@ -42,7 +42,15 @@ func codexTestHookBinary(t *testing.T, root string) {
 	if err := os.Mkdir(bin, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	wrapper := "#!/bin/sh\nENGRAM_TEST_HOOK_PROCESS=1 exec '" + filepath.ToSlash(executable) + "' -test.run=^TestCodexHookProcess$ -- \"$2\"\n"
+	// These pre-existing shell lifecycle fixtures exercise legacy-local native
+	// confirmation. The shell's explicit mock URL avoids its unrelated managed
+	// server startup; its native test wrapper must not reinterpret that harness
+	// URL as external-client inspection. Keep the actual endpoint via its port.
+	port := os.Getenv("ENGRAM_PORT")
+	if port == "" {
+		t.Fatal("legacy native wrapper requires configured local port")
+	}
+	wrapper := "#!/bin/sh\nENGRAM_TEST_HOOK_PROCESS=1 ENGRAM_URL= ENGRAM_SOCKET= ENGRAM_PORT='" + port + "' exec '" + filepath.ToSlash(executable) + "' -test.run=^TestCodexHookProcess$ -- \"$2\"\n"
 	if err := os.WriteFile(filepath.Join(bin, "engram"), []byte(wrapper), 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -67,8 +75,9 @@ func TestCodexLifecycleJSONPreservesOpaqueIdentity(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	useLegacyLocalHookEndpoint(t, endpoint.URL)
 	cmd := exec.Command(executable, "-test.run=^TestCodexHookProcess$", "--", "codex-register")
-	cmd.Env = append(os.Environ(), "ENGRAM_TEST_HOOK_PROCESS=1", "ENGRAM_URL="+endpoint.URL, "ENGRAM_HOOK_OUTPUT=json")
+	cmd.Env = append(os.Environ(), "ENGRAM_TEST_HOOK_PROCESS=1", "ENGRAM_HOOK_OUTPUT=json")
 	payload, _ := json.Marshal(codexPromptInput{SessionID: id, CWD: t.TempDir()})
 	cmd.Stdin = bytes.NewReader(payload)
 	output, err := cmd.Output()
@@ -105,9 +114,9 @@ func TestCodexResumeBindsEndedHostContinuation(t *testing.T) {
 	if response.StatusCode != http.StatusOK {
 		t.Fatalf("end status = %d", response.StatusCode)
 	}
-	t.Setenv("ENGRAM_URL", endpoint.URL)
+	useLegacyLocalHookEndpoint(t, endpoint.URL)
 	startup, _ := json.Marshal(codexPromptInput{SessionID: "ended-host", CWD: root})
-	if id := runCodexLifecycle("codex-register", startup, endpoint.URL); id != "ended-host:resume:2" {
+	if id := runCodexLifecycle("codex-register", startup, endpoint.URL, false).SessionID; id != "ended-host:resume:2" {
 		t.Fatalf("startup = %q", id)
 	}
 	input := []byte(`{"session_id":"ended-host","cwd":` + strconv.Quote(root) + `,"tool_name":"mcp__engram__mem_save","tool_input":{"session_id":"model-forged","title":"resume","content":"resume"}}`)
@@ -186,7 +195,7 @@ func TestCodexResumeLifecycleUsesConfirmedBinding(t *testing.T) {
 	_ = response.Body.Close()
 	input, _ := json.Marshal(codexPromptInput{CWD: root, SessionID: "host", Prompt: "resumed prompt"})
 	for _, phase := range []string{"codex-register", "codex-resolve"} {
-		if id := runCodexLifecycle(phase, input, endpoint.URL); id != "host:resume:2" {
+		if id := runCodexLifecycle(phase, input, endpoint.URL, false).SessionID; id != "host:resume:2" {
 			t.Fatalf("%s effective id = %q", phase, id)
 		}
 	}
@@ -200,9 +209,9 @@ func TestCodexResumeLifecycleUsesConfirmedBinding(t *testing.T) {
 		t.Fatalf("resolution/prompt registered: %d registrations", before)
 	}
 	missing, _ := json.Marshal(codexPromptInput{CWD: root, SessionID: "missing"})
-	_ = runCodexLifecycle("codex-session-end", missing, endpoint.URL)
-	_ = runCodexLifecycle("codex-session-end", input, endpoint.URL)
-	_ = runCodexLifecycle("codex-session-end", input, endpoint.URL)
+	runCodexLifecycle("codex-session-end", missing, endpoint.URL, false)
+	runCodexLifecycle("codex-session-end", input, endpoint.URL, false)
+	runCodexLifecycle("codex-session-end", input, endpoint.URL, false)
 	if registrations.Load() != before {
 		t.Fatal("close registered a session")
 	}
@@ -271,7 +280,7 @@ func TestCodexAdapterPersistsWritesForDistinctSameWorktreeHosts(t *testing.T) {
 		production.ServeHTTP(w, r)
 	}))
 	defer endpoint.Close()
-	t.Setenv("ENGRAM_URL", endpoint.URL)
+	useLegacyLocalHookEndpoint(t, endpoint.URL)
 	oldStdin, oldOutput := os.Stdin, claudeHookOutput
 	t.Cleanup(func() { os.Stdin, claudeHookOutput = oldStdin, oldOutput })
 	mcpServer := mcp.NewServerWithConfig(db, mcp.MCPConfig{DefaultProject: project}, nil)
@@ -368,6 +377,8 @@ func TestCodexSessionStartInterleavedHostWritesAndUnconfirmedRegistration(t *tes
 			_, _ = io.WriteString(w, `{"project":"codex-lifecycle","project_source":"config"}`)
 		case "/context":
 			_, _ = io.WriteString(w, `{"context":""}`)
+		case "/health":
+			production.ServeHTTP(w, r)
 		case "/sessions", "/runtime-sessions/resolve":
 			if reject.Load() {
 				rejected.Add(1)
@@ -381,7 +392,7 @@ func TestCodexSessionStartInterleavedHostWritesAndUnconfirmedRegistration(t *tes
 		}
 	}))
 	defer endpoint.Close()
-	t.Setenv("ENGRAM_URL", endpoint.URL)
+	useLegacyLocalHookEndpoint(t, endpoint.URL)
 	t.Setenv("HOME", root)
 	t.Setenv("ENGRAM_DATA_DIR", filepath.Join(root, "data"))
 	t.Setenv("CODEX_HOME", filepath.Join(root, "codex"))
@@ -482,6 +493,10 @@ func TestCodexSessionStartInterleavedHostWritesAndUnconfirmedRegistration(t *tes
 	}
 }
 
+func codexMockHealth(w http.ResponseWriter) {
+	_, _ = io.WriteString(w, `{"status":"ok","service":"engram","capabilities":{"runtime_session_resolution":true}}`)
+}
+
 func codexMockResolved(w http.ResponseWriter, r *http.Request) {
 	var request struct {
 		ID string `json:"id"`
@@ -507,6 +522,8 @@ func TestCodexUserPromptFirstMessageIsNetworkIndependent(t *testing.T) {
 				case "/project/current":
 					w.WriteHeader(tc.status)
 					_, _ = io.WriteString(w, tc.authority)
+				case "/health":
+					codexMockHealth(w)
 				case "/runtime-sessions/resolve":
 					codexMockResolved(w, r)
 				case "/prompts":
@@ -534,6 +551,8 @@ func TestCodexUserPromptSubsequentMessageSharesDeadlineAndPersistsOnce(t *testin
 		switch r.URL.Path {
 		case "/project/current":
 			_, _ = io.WriteString(w, `{"project":"engram","project_source":"git_root"}`)
+		case "/health":
+			codexMockHealth(w)
 		case "/runtime-sessions/resolve":
 			codexMockResolved(w, r)
 		case "/prompts":
@@ -560,6 +579,57 @@ func TestCodexUserPromptSubsequentMessageSharesDeadlineAndPersistsOnce(t *testin
 		t.Fatalf("prompt posts = %d, want one dispatch per call without retry", got)
 	}
 }
+
+// A Codex UserPromptSubmit reply reaches the model only through
+// hookSpecificOutput.additionalContext - the field the Claude Code plugin has
+// used since #653. A top-level systemMessage renders to the terminal as a
+// user-facing warning and is never delivered to the model (issue #2526).
+func TestCodexUserPromptReminderUsesModelVisibleContext(t *testing.T) {
+	now := time.Date(2026, 2, 20, 12, 0, 0, 0, time.UTC)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/project/current":
+			_, _ = io.WriteString(w, `{"project":"engram","project_source":"git_root"}`)
+		case "/health":
+			codexMockHealth(w)
+		case "/runtime-sessions/resolve":
+			codexMockResolved(w, r)
+		case "/prompts":
+			w.WriteHeader(http.StatusNoContent)
+		case "/sessions/s":
+			_, _ = io.WriteString(w, `{"started_at":"2026-02-20T11:40:00Z"}`)
+		case "/observations":
+			_, _ = io.WriteString(w, `[{"created_at":"2026-02-20T11:40:00Z"}]`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	stateDir := t.TempDir()
+	input := []byte(`{"cwd":"C:/work","session_id":"s","prompt":"remind me"}`)
+	_ = runCodexUserPromptSubmit(input, server.URL, stateDir, func() time.Time { return now })
+	output := string(runCodexUserPromptSubmit(input, server.URL, stateDir, func() time.Time { return now }))
+
+	var reply struct {
+		HookSpecificOutput struct {
+			HookEventName     string `json:"hookEventName"`
+			AdditionalContext string `json:"additionalContext"`
+		} `json:"hookSpecificOutput"`
+		SystemMessage string `json:"systemMessage"`
+	}
+	if err := json.Unmarshal([]byte(output), &reply); err != nil {
+		t.Fatalf("reminder output = %q, want valid JSON: %v", output, err)
+	}
+	if reply.SystemMessage != "" || strings.Contains(output, "systemMessage") {
+		t.Errorf("reminder output = %q - systemMessage shows the user a warning and never reaches the model (issue #2526)", output)
+	}
+	if reply.HookSpecificOutput.HookEventName != "UserPromptSubmit" ||
+		!strings.Contains(reply.HookSpecificOutput.AdditionalContext, "MEMORY REMINDER") {
+		t.Errorf("reminder output = %q, want the reminder in hookSpecificOutput.additionalContext", output)
+	}
+}
+
 func TestCodexUserPromptProjectAuthorityMatchesUnixJQ(t *testing.T) {
 	now := time.Date(2026, 2, 20, 12, 0, 0, 0, time.UTC)
 	cases := []struct {
@@ -578,6 +648,8 @@ func TestCodexUserPromptProjectAuthorityMatchesUnixJQ(t *testing.T) {
 				switch r.URL.Path {
 				case "/project/current":
 					_, _ = io.WriteString(w, tc.authority)
+				case "/health":
+					codexMockHealth(w)
 				case "/runtime-sessions/resolve":
 					codexMockResolved(w, r)
 				case "/sessions/s-1":
@@ -622,6 +694,8 @@ func TestCodexUserPromptReminderBoundaries(t *testing.T) {
 				case "/project/current":
 					w.WriteHeader(tc.status)
 					_, _ = io.WriteString(w, `{"project":"engram","project_source":"git_root"}`)
+				case "/health":
+					codexMockHealth(w)
 				case "/runtime-sessions/resolve":
 					codexMockResolved(w, r)
 				case "/sessions/s":
@@ -670,6 +744,8 @@ func TestCodexUserPromptExactReminderCutoffs(t *testing.T) {
 				switch r.URL.Path {
 				case "/project/current":
 					_, _ = io.WriteString(w, `{"project":"engram","project_source":"git_root"}`)
+				case "/health":
+					codexMockHealth(w)
 				case "/runtime-sessions/resolve":
 					codexMockResolved(w, r)
 				case "/sessions/s":
@@ -800,6 +876,8 @@ func TestCodexUserPromptTimeoutFailsOpenWithoutRetry(t *testing.T) {
 		switch r.URL.Path {
 		case "/project/current":
 			_, _ = io.WriteString(w, `{"project":"engram","project_source":"git_root"}`)
+		case "/health":
+			codexMockHealth(w)
 		case "/runtime-sessions/resolve":
 			_, _ = io.WriteString(w, `{"id":"timeout","status":"resolved"}`)
 		case "/prompts":
@@ -909,5 +987,18 @@ func TestCodexJSONToleratesResponseCloseError(t *testing.T) {
 	}
 	if decoded["project"] != "engram" || requests != 1 || closes != 1 {
 		t.Fatalf("decoded=%q requests=%d closes=%d, want one successful request and close", decoded["project"], requests, closes)
+	}
+}
+
+func TestCoreHostPromptBootstrap(t *testing.T) {
+	t.Setenv("ENGRAM_PROFILE", "core")
+	codex := runCodexUserPromptSubmit([]byte(`{"session_id":"profile"}`), "", t.TempDir(), time.Now)
+	if !json.Valid(codex) {
+		t.Fatal("invalid Codex hook JSON")
+	}
+	for _, message := range []string{string(codex), claudeWindowsPromptBootstrap()} {
+		if !strings.Contains(message, "mem_context") || strings.Contains(message, "ToolSearch") || strings.Contains(message, "mem_session_") {
+			t.Fatal(message)
+		}
 	}
 }

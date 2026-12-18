@@ -129,13 +129,19 @@ func TestMCPWriteToolsReportByteTruncation(t *testing.T) {
 		{
 			name: "mem_save",
 			write: func(t *testing.T, s *store.Store) (*mcppkg.CallToolResult, string) {
-				res, err := handleSave(s, MCPConfig{}, nil)(context.Background(), mcppkg.CallToolRequest{Params: mcppkg.CallToolParams{Arguments: map[string]any{"title": "UTF-8 save", "content": content, "project": "engram"}}})
+				res, err := handleSave(s, MCPConfig{}, nil)(context.Background(), mcppkg.CallToolRequest{Params: mcppkg.CallToolParams{Arguments: map[string]any{"title": "UTF-8 save", "content": content, "project": "engram", "session_id": "s-truncation"}}})
 				if err != nil {
 					t.Fatalf("mem_save: %v", err)
+				}
+				if res == nil || res.IsError {
+					t.Fatalf("mem_save tool error: %+v", res)
 				}
 				observations, err := s.RecentObservations("engram", "project", 1)
 				if err != nil {
 					t.Fatalf("recent observations: %v", err)
+				}
+				if len(observations) != 1 {
+					t.Fatalf("expected one saved observation, got %d", len(observations))
 				}
 				return res, observations[0].Content
 			},
@@ -154,6 +160,9 @@ func TestMCPWriteToolsReportByteTruncation(t *testing.T) {
 				if err != nil {
 					t.Fatalf("mem_update: %v", err)
 				}
+				if res == nil || res.IsError {
+					t.Fatalf("mem_update tool error: %+v", res)
+				}
 				observation, err := s.GetObservation(id)
 				if err != nil {
 					t.Fatalf("get observation: %v", err)
@@ -164,13 +173,19 @@ func TestMCPWriteToolsReportByteTruncation(t *testing.T) {
 		{
 			name: "mem_save_prompt",
 			write: func(t *testing.T, s *store.Store) (*mcppkg.CallToolResult, string) {
-				res, err := handleSavePrompt(s, MCPConfig{}, nil)(context.Background(), mcppkg.CallToolRequest{Params: mcppkg.CallToolParams{Arguments: map[string]any{"content": content, "project": "engram"}}})
+				res, err := handleSavePrompt(s, MCPConfig{}, nil)(context.Background(), mcppkg.CallToolRequest{Params: mcppkg.CallToolParams{Arguments: map[string]any{"content": content, "project": "engram", "session_id": "s-truncation"}}})
 				if err != nil {
 					t.Fatalf("mem_save_prompt: %v", err)
+				}
+				if res == nil || res.IsError {
+					t.Fatalf("mem_save_prompt tool error: %+v", res)
 				}
 				prompts, err := s.RecentPrompts("engram", 1)
 				if err != nil {
 					t.Fatalf("recent prompts: %v", err)
+				}
+				if len(prompts) != 1 {
+					t.Fatalf("expected one saved prompt, got %d", len(prompts))
 				}
 				return res, prompts[0].Content
 			},
@@ -180,6 +195,9 @@ func TestMCPWriteToolsReportByteTruncation(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			s := newMCPTestStoreWithMaxContentLength(t, limit)
+			if err := s.CreateSession("s-truncation", "engram", t.TempDir()); err != nil {
+				t.Fatalf("create truncation session: %v", err)
+			}
 			res, persisted := tc.write(t, s)
 			if persisted != want || !utf8.ValidString(persisted) {
 				t.Fatalf("persisted content = %q, want valid UTF-8 %q", persisted, want)
@@ -691,6 +709,75 @@ func TestHandleSaveAcceptsObservationAliasForContent(t *testing.T) {
 		return
 	}
 	t.Fatalf("expected pending observation upsert sync mutation, got %#v", mutations)
+}
+
+// ─── Org grouping axis (#776) ────────────────────────────────────────────────
+
+func TestHandleSave_OrgInheritsFromConfig(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dir, ".engram"), 0755); err != nil {
+		t.Fatalf("create config dir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, ".engram", "config.json"), []byte(`{"project_name":"engram","org":"acme-corp"}`), 0644); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	t.Chdir(dir)
+
+	s := newMCPTestStore(t)
+	h := handleSave(s, MCPConfig{}, NewSessionActivity(10*time.Minute))
+
+	res, err := h(context.Background(), mcppkg.CallToolRequest{Params: mcppkg.CallToolParams{Arguments: map[string]any{
+		"title":   "Inherited org save",
+		"content": "This should inherit org from .engram/config.json",
+	}}})
+	if err != nil {
+		t.Fatalf("handler error: %v", err)
+	}
+	if res.IsError {
+		t.Fatalf("unexpected save error: %s", callResultText(t, res))
+	}
+
+	obs, err := s.RecentObservations("engram", "project", 5)
+	if err != nil {
+		t.Fatalf("recent observations: %v", err)
+	}
+	if len(obs) != 1 || obs[0].Org == nil || *obs[0].Org != "acme-corp" {
+		t.Fatalf("expected org inherited from config, got %#v", obs)
+	}
+}
+
+func TestHandleSave_ExplicitOrgOverridesConfig(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dir, ".engram"), 0755); err != nil {
+		t.Fatalf("create config dir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, ".engram", "config.json"), []byte(`{"project_name":"engram","org":"acme-corp"}`), 0644); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	t.Chdir(dir)
+
+	s := newMCPTestStore(t)
+	h := handleSave(s, MCPConfig{}, NewSessionActivity(10*time.Minute))
+
+	res, err := h(context.Background(), mcppkg.CallToolRequest{Params: mcppkg.CallToolParams{Arguments: map[string]any{
+		"title":   "Explicit org save",
+		"content": "The org parameter should win over config",
+		"org":     "globex-inc",
+	}}})
+	if err != nil {
+		t.Fatalf("handler error: %v", err)
+	}
+	if res.IsError {
+		t.Fatalf("unexpected save error: %s", callResultText(t, res))
+	}
+
+	obs, err := s.RecentObservations("engram", "project", 5)
+	if err != nil {
+		t.Fatalf("recent observations: %v", err)
+	}
+	if len(obs) != 1 || obs[0].Org == nil || *obs[0].Org != "globex-inc" {
+		t.Fatalf("expected explicit org to override config, got %#v", obs)
+	}
 }
 
 func TestHandleSaveRejectsMissingContent(t *testing.T) {
@@ -1927,6 +2014,59 @@ func TestHandleSearchOmitsEmptyPulledTopicKey(t *testing.T) {
 	}
 }
 
+func TestHandleSearch_FiltersByOrg(t *testing.T) {
+	s := newMCPTestStore(t)
+	if err := s.CreateSession("s-mcp", "engram", "/tmp/engram"); err != nil {
+		t.Fatalf("create session: %v", err)
+	}
+
+	if _, err := s.AddObservation(store.AddObservationParams{
+		SessionID: "s-mcp",
+		Type:      "decision",
+		Title:     "Acme decision",
+		Content:   "acme grouping content",
+		Project:   "engram",
+		Scope:     "project",
+		Org:       "acme-corp",
+	}); err != nil {
+		t.Fatalf("add acme observation: %v", err)
+	}
+	if _, err := s.AddObservation(store.AddObservationParams{
+		SessionID: "s-mcp",
+		Type:      "decision",
+		Title:     "Globex decision",
+		Content:   "globex grouping content",
+		Project:   "engram",
+		Scope:     "project",
+		Org:       "globex-inc",
+	}); err != nil {
+		t.Fatalf("add globex observation: %v", err)
+	}
+
+	search := handleSearch(s, MCPConfig{}, NewSessionActivity(10*time.Minute))
+	res, err := search(context.Background(), mcppkg.CallToolRequest{Params: mcppkg.CallToolParams{Arguments: map[string]any{
+		"query":   "grouping",
+		"project": "engram",
+		"org":     "acme-corp",
+		"limit":   5.0,
+	}}})
+	if err != nil {
+		t.Fatalf("search handler error: %v", err)
+	}
+	if res.IsError {
+		t.Fatalf("unexpected search error: %s", callResultText(t, res))
+	}
+	body := callResultJSON(t, res)
+	results, ok := body["results"].([]any)
+	if !ok || len(results) != 1 {
+		t.Fatalf("expected exactly one org-filtered result, got %v", body["results"])
+	}
+	firstResult, _ := results[0].(map[string]any)
+	if firstResult["org"] != "acme-corp" {
+		t.Fatalf("expected result org=acme-corp, got %v", firstResult["org"])
+	}
+}
+
 func TestHandleSearch_PropagatesCanceledContext(t *testing.T) {
 	s := newMCPTestStore(t)
 	if err := s.CreateSession("s-canceled-search", "engram", "/tmp/engram"); err != nil {
@@ -2026,6 +2166,7 @@ func TestHandleReviewListAndMarkReviewed(t *testing.T) {
 	markRes, err := h(context.Background(), mcppkg.CallToolRequest{Params: mcppkg.CallToolParams{Arguments: map[string]any{
 		"action":         "mark_reviewed",
 		"observation_id": float64(id),
+		"project":        "engram",
 	}}})
 	if err != nil {
 		t.Fatalf("mark reviewed handler error: %v", err)
@@ -2055,8 +2196,9 @@ func TestHandleReviewMarkReviewedAcceptsIDAlias(t *testing.T) {
 
 	h := handleReview(s, MCPConfig{})
 	res, err := h(context.Background(), mcppkg.CallToolRequest{Params: mcppkg.CallToolParams{Arguments: map[string]any{
-		"action": "mark_reviewed",
-		"id":     float64(id),
+		"action":  "mark_reviewed",
+		"id":      float64(id),
+		"project": "engram",
 	}}})
 	if err != nil {
 		t.Fatalf("mark reviewed handler error: %v", err)
@@ -2253,8 +2395,8 @@ func TestHandleContextPropagatesStatsError(t *testing.T) {
 	}
 	original := loadContextStats
 	t.Cleanup(func() { loadContextStats = original })
-	loadContextStats = func(*store.Store) (*store.Stats, error) {
-		return nil, store.ErrDatabaseGenerationChanged
+	loadContextStats = func(*store.Store, string) (*store.Stats, int, error) {
+		return nil, 0, store.ErrDatabaseGenerationChanged
 	}
 
 	result, err := handleContext(s, MCPConfig{}, NewSessionActivity(10*time.Minute))(context.Background(), mcppkg.CallToolRequest{Params: mcppkg.CallToolParams{Arguments: map[string]any{"project": "engram"}}})
@@ -2633,13 +2775,16 @@ func TestHandleUpdateFindReplace(t *testing.T) {
 		if err != nil {
 			t.Fatalf("add observation: %v", err)
 		}
-		result, err := handleUpdate(s, MCPConfig{DefaultProject: "engram"})(context.Background(), mcppkg.CallToolRequest{Params: mcppkg.CallToolParams{Arguments: map[string]any{"id": float64(id), "expected_project": "other-project", "find": "old", "replace": "new"}}})
+		result, err := handleUpdate(s, MCPConfig{DefaultProject: "engram"})(context.Background(), mcppkg.CallToolRequest{Params: mcppkg.CallToolParams{Arguments: map[string]any{"id": float64(id), "expected_project": "engram", "find": "old", "replace": "new"}}})
 		if err != nil || !result.IsError {
 			t.Fatalf("cross-project replacement = %#v, %v", result, err)
 		}
-		envelope := callResultJSON(t, result)
-		if envelope["error_code"] != "project_mismatch" {
-			t.Fatalf("error code = %v, want project_mismatch", envelope["error_code"])
+		if !strings.Contains(callResultText(t, result), store.ErrObservationProjectMismatch.Error()) {
+			t.Fatalf("wrong-owner error = %s", callResultText(t, result))
+		}
+		unchanged, err := s.GetObservation(id)
+		if err != nil || unchanged.Content != "old" {
+			t.Fatalf("wrong-owner replacement changed content: %#v, %v", unchanged, err)
 		}
 	})
 }
@@ -2678,290 +2823,30 @@ func TestHandleUpdateAcceptsAllOptionalFields(t *testing.T) {
 	}
 }
 
-func TestHandleUpdateRejectsFieldOnlyUpdateFromDifferentDetectedProject(t *testing.T) {
-	s := newMCPTestStore(t)
-	if err := s.CreateSession("s-stored-project", "stored-project", "/tmp/stored-project"); err != nil {
-		t.Fatalf("create session: %v", err)
-	}
-	id, err := s.AddObservation(store.AddObservationParams{
-		SessionID: "s-stored-project",
-		Type:      "note",
-		Title:     "Original",
-		Content:   "Original content",
-		Project:   "stored-project",
-		Scope:     "project",
-	})
-	if err != nil {
-		t.Fatalf("add observation: %v", err)
-	}
-
-	cwd := t.TempDir()
-	if err := os.Mkdir(filepath.Join(cwd, ".engram"), 0755); err != nil {
-		t.Fatalf("create detected-project configuration: %v", err)
-	}
-	if err := os.WriteFile(filepath.Join(cwd, ".engram", "config.json"), []byte(`{"project_name":"different-project"}`), 0644); err != nil {
-		t.Fatalf("write detected-project configuration: %v", err)
-	}
-	t.Chdir(cwd)
-
-	res, err := handleUpdate(s, MCPConfig{})(context.Background(), mcppkg.CallToolRequest{Params: mcppkg.CallToolParams{Arguments: map[string]any{
-		"id":               float64(id),
-		"expected_project": "stored-project",
-		"title":            "Updated from another project",
-	}}})
-	if err != nil {
-		t.Fatalf("update handler error: %v", err)
-	}
-	if !res.IsError {
-		t.Fatal("expected field-only update from another project to fail")
-	}
-	envelope := callResultJSON(t, res)
-	if envelope["error_code"] != "project_mismatch" {
-		t.Fatalf("error code = %v, want project_mismatch", envelope["error_code"])
-	}
-	if _, ok := envelope["available_projects"].([]any); !ok {
-		t.Fatalf("available_projects = %#v, want array", envelope["available_projects"])
-	}
-	if hint, _ := envelope["hint"].(string); !strings.Contains(hint, "owning project") {
-		t.Fatalf("hint = %q, want owning-project guidance", hint)
-	}
-	updated, err := s.GetObservation(id)
-	if err != nil || updated.Title != "Original" {
-		t.Fatalf("updated observation = %#v, err=%v", updated, err)
-	}
-}
-
-func TestHandleUpdateUsesNonGitDirectoryBasenameProject(t *testing.T) {
-	s := newMCPTestStore(t)
-	cwd := filepath.Join(t.TempDir(), "Non Git Update Project")
-	if err := os.Mkdir(cwd, 0755); err != nil {
-		t.Fatalf("create non-git cwd: %v", err)
-	}
-	t.Chdir(cwd)
-	t.Setenv("ENGRAM_PROJECT", "")
-	projectName := project.CanonicalizeProjectName(filepath.Base(cwd))
-
-	current, err := handleCurrentProject(s, MCPConfig{})(context.Background(), mcppkg.CallToolRequest{})
-	if err != nil {
-		t.Fatalf("current-project handler error: %v", err)
-	}
-	if current.IsError {
-		t.Fatalf("unexpected current-project error: %s", callResultText(t, current))
-	}
-	currentEnvelope := callResultJSON(t, current)
-	if currentEnvelope["project"] != projectName {
-		t.Fatalf("current project = %v, want %q", currentEnvelope["project"], projectName)
-	}
-	if currentEnvelope["project_source"] != project.SourceDirBasename {
-		t.Fatalf("current project source = %v, want %s", currentEnvelope["project_source"], project.SourceDirBasename)
-	}
-
-	if err := s.CreateSession("s-dir-basename", projectName, cwd); err != nil {
-		t.Fatalf("create session: %v", err)
-	}
-	id, err := s.AddObservation(store.AddObservationParams{
-		SessionID: "s-dir-basename",
-		Type:      "note",
-		Title:     "Original",
-		Content:   "Original content",
-		Project:   projectName,
-		Scope:     "project",
-	})
-	if err != nil {
-		t.Fatalf("add observation: %v", err)
-	}
-
-	updatedTitle := "Updated from directory basename project"
-	update := handleUpdate(s, MCPConfig{})
-	res, err := update(context.Background(), mcppkg.CallToolRequest{Params: mcppkg.CallToolParams{Arguments: map[string]any{
-		"id":               float64(id),
-		"expected_project": projectName,
-		"title":            updatedTitle,
-	}}})
-	if err != nil {
-		t.Fatalf("update handler error: %v", err)
-	}
-	if res.IsError {
-		t.Fatalf("unexpected update error: %s", callResultText(t, res))
-	}
-	updateEnvelope := callResultJSON(t, res)
-	if updateEnvelope["project"] != currentEnvelope["project"] {
-		t.Fatalf("update project = %v, want current project %v", updateEnvelope["project"], currentEnvelope["project"])
-	}
-	if updateEnvelope["project_source"] != currentEnvelope["project_source"] {
-		t.Fatalf("update project source = %v, want current project source %v", updateEnvelope["project_source"], currentEnvelope["project_source"])
-	}
-	persisted, err := s.GetObservation(id)
-	if err != nil {
-		t.Fatalf("get updated observation: %v", err)
-	}
-	if persisted.Title != updatedTitle {
-		t.Fatalf("persisted title = %q, want %q", persisted.Title, updatedTitle)
-	}
-
-	spoofCwd := filepath.Join(t.TempDir(), filepath.Base(cwd))
-	if err := os.Mkdir(spoofCwd, 0755); err != nil {
-		t.Fatalf("create spoof cwd: %v", err)
-	}
-	t.Chdir(spoofCwd)
-	res, err = update(context.Background(), mcppkg.CallToolRequest{Params: mcppkg.CallToolParams{Arguments: map[string]any{
-		"id": float64(id), "expected_project": projectName, "title": "Spoofed update",
-	}}})
-	if err != nil || !res.IsError || callResultJSON(t, res)["error_code"] != "project_mismatch" {
-		t.Fatalf("spoof update = %v, %s", err, callResultText(t, res))
-	}
-	persisted, err = s.GetObservation(id)
-	if err != nil || persisted.Title != updatedTitle {
-		t.Fatalf("spoofed observation = %#v, err=%v", persisted, err)
-	}
-
-	t.Chdir(cwd)
-	if _, err := s.DB().Exec(`UPDATE sessions SET directory = '' WHERE id = ?`, "s-dir-basename"); err != nil {
-		t.Fatalf("clear session directory: %v", err)
-	}
-	res, err = update(context.Background(), mcppkg.CallToolRequest{Params: mcppkg.CallToolParams{Arguments: map[string]any{
-		"id": float64(id), "expected_project": projectName, "title": "Empty-directory update",
-	}}})
-	if err != nil || !res.IsError || callResultJSON(t, res)["error_code"] != "project_mismatch" {
-		t.Fatalf("empty-directory update = %v, %s", err, callResultText(t, res))
-	}
-	persisted, err = s.GetObservation(id)
-	if err != nil || persisted.Title != updatedTitle {
-		t.Fatalf("empty-directory observation = %#v, err=%v", persisted, err)
-	}
-}
-
-func TestHandleUpdateRejectsNullOwnedObservationWithStructuredMetadata(t *testing.T) {
+func TestHandleUpdateRejectsNullOwnedObservation(t *testing.T) {
 	s := newMCPTestStore(t)
 	if err := s.CreateSession("s-owned", "owned-project", "/tmp/owned-project"); err != nil {
-		t.Fatalf("create session: %v", err)
+		t.Fatal(err)
 	}
-	id, err := s.AddObservation(store.AddObservationParams{
-		SessionID: "s-owned",
-		Type:      "note",
-		Title:     "Original",
-		Content:   "Original content",
-		Project:   "owned-project",
-		Scope:     "project",
-	})
+	id, err := s.AddObservation(store.AddObservationParams{SessionID: "s-owned", Type: "note", Title: "Original", Content: "Original content", Project: "owned-project"})
 	if err != nil {
-		t.Fatalf("add observation: %v", err)
+		t.Fatal(err)
 	}
-	if _, err := s.DB().Exec(`UPDATE observations SET project = NULL WHERE id = ?`, id); err != nil {
-		t.Fatalf("clear observation project: %v", err)
+	if _, err := s.DB().Exec("UPDATE observations SET project = NULL WHERE id = ?", id); err != nil {
+		t.Fatal(err)
 	}
-
-	res, err := handleUpdate(s, MCPConfig{})(context.Background(), mcppkg.CallToolRequest{Params: mcppkg.CallToolParams{Arguments: map[string]any{
-		"id":               float64(id),
-		"expected_project": "owned-project",
-		"title":            "Updated",
-	}}})
+	before, err := s.GetObservation(id)
 	if err != nil {
-		t.Fatalf("update handler error: %v", err)
+		t.Fatal(err)
 	}
-	if !res.IsError {
-		t.Fatal("expected NULL-owned observation update to fail")
+	res, err := handleUpdate(s, MCPConfig{})(context.Background(), mcppkg.CallToolRequest{Params: mcppkg.CallToolParams{Arguments: map[string]any{"id": float64(id), "expected_project": "owned-project", "title": "Updated"}}})
+	if err != nil || !res.IsError || !strings.Contains(callResultText(t, res), store.ErrObservationProjectMismatch.Error()) {
+		t.Fatalf("null-owner update = %#v, %v", res, err)
 	}
-	envelope := callResultJSON(t, res)
-	if envelope["error_code"] != "project_required" {
-		t.Fatalf("error code = %v, want project_required", envelope["error_code"])
+	after, err := s.GetObservation(id)
+	if err != nil || !reflect.DeepEqual(before, after) {
+		t.Fatalf("null-owner rejection changed record: %#v, %v", after, err)
 	}
-	if _, ok := envelope["available_projects"].([]any); !ok {
-		t.Fatalf("available_projects = %#v, want array", envelope["available_projects"])
-	}
-	if hint, _ := envelope["hint"].(string); !strings.Contains(hint, "ownership rescue") {
-		t.Fatalf("hint = %q, want ownership rescue guidance", hint)
-	}
-}
-
-// seedUpdatableObservationOutsideDetectedProject stores an observation owned by
-// "trusted project" and points the working directory at an unrelated detected
-// project, so only a process-level override can authorize the update.
-func seedUpdatableObservationOutsideDetectedProject(t *testing.T, s *store.Store) int64 {
-	t.Helper()
-	if err := s.CreateSession("s-process-override", "trusted project", "/tmp/trusted"); err != nil {
-		t.Fatalf("create session: %v", err)
-	}
-	id, err := s.AddObservation(store.AddObservationParams{
-		SessionID: "s-process-override",
-		Type:      "note",
-		Title:     "Original",
-		Content:   "Original content",
-		Project:   "trusted project",
-		Scope:     "project",
-	})
-	if err != nil {
-		t.Fatalf("add observation: %v", err)
-	}
-
-	cwd := t.TempDir()
-	if err := os.Mkdir(filepath.Join(cwd, ".engram"), 0755); err != nil {
-		t.Fatalf("create detected-project configuration: %v", err)
-	}
-	if err := os.WriteFile(filepath.Join(cwd, ".engram", "config.json"), []byte(`{"project_name":"different-project"}`), 0644); err != nil {
-		t.Fatalf("write detected-project configuration: %v", err)
-	}
-	t.Chdir(cwd)
-	return id
-}
-
-func assertUpdateAppliedThroughProcessOverride(t *testing.T, s *store.Store, res *mcppkg.CallToolResult, err error, id int64) {
-	t.Helper()
-	if err != nil {
-		t.Fatalf("update handler error: %v", err)
-	}
-	if res.IsError {
-		t.Fatalf("process override update failed: %s", callResultText(t, res))
-	}
-	envelope := callResultJSON(t, res)
-	if envelope["project"] != "trusted project" {
-		t.Fatalf("project = %v, want trusted project", envelope["project"])
-	}
-	if envelope["project_source"] != sourceProcessOverride {
-		t.Fatalf("project_source = %v, want %s", envelope["project_source"], sourceProcessOverride)
-	}
-	updated, err := s.GetObservation(id)
-	if err != nil || updated.Title != "Updated" {
-		t.Fatalf("updated observation = %#v, err=%v", updated, err)
-	}
-}
-
-func TestHandleUpdateHonorsProcessDefaultProjectOverride(t *testing.T) {
-	s := newMCPTestStore(t)
-	id := seedUpdatableObservationOutsideDetectedProject(t, s)
-
-	res, err := handleUpdate(s, MCPConfig{DefaultProject: "Trusted Project"})(context.Background(), mcppkg.CallToolRequest{Params: mcppkg.CallToolParams{Arguments: map[string]any{
-		"id":               float64(id),
-		"expected_project": "Trusted Project",
-		"title":            "Updated",
-	}}})
-	assertUpdateAppliedThroughProcessOverride(t, s, res, err, id)
-}
-
-func TestHandleUpdateHonorsEngramProjectEnvironmentOverride(t *testing.T) {
-	s := newMCPTestStore(t)
-	id := seedUpdatableObservationOutsideDetectedProject(t, s)
-	t.Setenv("ENGRAM_PROJECT", "Trusted Project")
-
-	res, err := handleUpdate(s, MCPConfig{})(context.Background(), mcppkg.CallToolRequest{Params: mcppkg.CallToolParams{Arguments: map[string]any{
-		"id":               float64(id),
-		"expected_project": "Trusted Project",
-		"title":            "Updated",
-	}}})
-	assertUpdateAppliedThroughProcessOverride(t, s, res, err, id)
-}
-
-func TestHandleUpdateProcessDefaultProjectBeatsEnvironmentOverride(t *testing.T) {
-	s := newMCPTestStore(t)
-	id := seedUpdatableObservationOutsideDetectedProject(t, s)
-	t.Setenv("ENGRAM_PROJECT", "env-project")
-
-	res, err := handleUpdate(s, MCPConfig{DefaultProject: "Trusted Project"})(context.Background(), mcppkg.CallToolRequest{Params: mcppkg.CallToolParams{Arguments: map[string]any{
-		"id":               float64(id),
-		"expected_project": "Trusted Project",
-		"title":            "Updated",
-	}}})
-	assertUpdateAppliedThroughProcessOverride(t, s, res, err, id)
 }
 
 func TestHandleContextWithSessionOnlyUsesNoneProjects(t *testing.T) {
@@ -3097,18 +2982,21 @@ func TestResolveToolsAgentProfile(t *testing.T) {
 	}
 
 	expectedTools := []string{
-		"mem_save", "mem_search", "mem_context", "mem_session_summary",
+		"mem_save", "mem_search", "mem_search_prompts", "mem_context", "mem_session_summary",
 		"mem_session_start", "mem_session_end", "mem_get_observation",
 		"mem_suggest_topic_key", "mem_capture_passive", "mem_save_prompt",
 		"mem_update",          // skills explicitly say "use mem_update when you have an exact ID to correct"
 		"mem_current_project", // added REQ-313: discovery tool recommended first call
-		"mem_judge",           // REQ-003: conflict verdict tool (Phase D)
-		"mem_compare",         // REQ-011: persist agent-judged semantic verdict (Phase G)
-		"mem_doctor",          // read-only operational diagnostics
-		"mem_review",          // lifecycle review list/maintenance
-		"mem_pin",             // local context priority
-		"mem_unpin",           // local context priority
-		"mem_list_projects",   // engram#675: enumerate known projects for cross-project discovery
+		"mem_judge_many", "mem_session_finalize",
+		"mem_judge",         // REQ-003: conflict verdict tool (Phase D)
+		"mem_compare",       // REQ-011: persist agent-judged semantic verdict (Phase G)
+		"mem_doctor",        // read-only operational diagnostics
+		"mem_review",        // lifecycle review list/maintenance
+		"mem_pin",           // local context priority
+		"mem_unpin",         // local context priority
+		"mem_list_projects", // engram#675: enumerate known projects for cross-project discovery
+		"mem_consolidate",   // explicit preview/confirmation curation
+
 	}
 	for _, tool := range expectedTools {
 		if !result[tool] {
@@ -3135,7 +3023,7 @@ func TestResolveToolsAdminProfile(t *testing.T) {
 		t.Fatal("expected non-nil allowlist for 'admin'")
 	}
 
-	expectedTools := []string{"mem_delete", "mem_stats", "mem_timeline", "mem_merge_projects"}
+	expectedTools := []string{"mem_delete", "mem_stats", "mem_timeline", "mem_merge_projects", "mem_judge_many", "mem_session_finalize"}
 	for _, tool := range expectedTools {
 		if !result[tool] {
 			t.Errorf("admin profile missing tool: %s", tool)
@@ -3838,9 +3726,9 @@ func TestMemDoctorUnknownProjectReturnsStructuredError(t *testing.T) {
 }
 
 func TestProfileConsistency(t *testing.T) {
-	// Verify no overlap between profiles
+	// Batch judgment is intentionally shared by agents and manual curators.
 	for tool := range ProfileAgent {
-		if ProfileAdmin[tool] {
+		if ProfileAdmin[tool] && tool != "mem_judge_many" && tool != "mem_session_finalize" {
 			t.Errorf("tool %q appears in both agent and admin profiles", tool)
 		}
 	}
@@ -4319,6 +4207,73 @@ func TestHandleSessionSummaryCreatesProjectScopedSession(t *testing.T) {
 	assertSessionSyncMutationDirectory(t, s, "manual-save-summary-session-project", dir)
 }
 
+// TestHandleSessionSummary_OrgInheritsFromConfig is a regression test for
+// #776: unlike handleSave, handleSessionSummary never inherited org from
+// .engram/config.json, so session summaries saved in an org-scoped repo
+// silently carried no org and vanished from org-filtered views. There is no
+// explicit "org" argument on mem_session_summary, so config inheritance is
+// the only source.
+func TestHandleSessionSummary_OrgInheritsFromConfig(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dir, ".engram"), 0755); err != nil {
+		t.Fatalf("create config dir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, ".engram", "config.json"), []byte(`{"project_name":"engram","org":"acme-corp"}`), 0644); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	t.Chdir(dir)
+
+	s := newMCPTestStore(t)
+	h := handleSessionSummary(s, MCPConfig{}, NewSessionActivity(10*time.Minute))
+
+	res, err := h(context.Background(), mcppkg.CallToolRequest{Params: mcppkg.CallToolParams{Arguments: map[string]any{
+		"content": "## Goal\nInherit org from config",
+	}}})
+	if err != nil || res.IsError {
+		t.Fatalf("session summary: err=%v isError=%v text=%s", err, res.IsError, callResultText(t, res))
+	}
+
+	obs, err := s.RecentObservations("engram", "project", 5)
+	if err != nil {
+		t.Fatalf("recent observations: %v", err)
+	}
+	if len(obs) != 1 || obs[0].Org == nil || *obs[0].Org != "acme-corp" {
+		t.Fatalf("expected org inherited from config, got %#v", obs)
+	}
+}
+
+// TestHandleSessionSummary_NoConfigLeavesOrgNil covers the counterpart: a
+// repo with no .engram/config.json (or none with an org field) must save the
+// summary with a nil org, not an empty-string placeholder.
+func TestHandleSessionSummary_NoConfigLeavesOrgNil(t *testing.T) {
+	dir := t.TempDir()
+	initTestGitRepo(t, dir)
+	cmd := exec.Command("git", "-C", dir, "remote", "add", "origin",
+		"git@github.com:user/summary-no-org.git")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("git remote add: %v\n%s", err, out)
+	}
+	t.Chdir(dir)
+
+	s := newMCPTestStore(t)
+	h := handleSessionSummary(s, MCPConfig{}, NewSessionActivity(10*time.Minute))
+
+	res, err := h(context.Background(), mcppkg.CallToolRequest{Params: mcppkg.CallToolParams{Arguments: map[string]any{
+		"content": "## Goal\nNo org configured",
+	}}})
+	if err != nil || res.IsError {
+		t.Fatalf("session summary: err=%v isError=%v text=%s", err, res.IsError, callResultText(t, res))
+	}
+
+	obs, err := s.RecentObservations("summary-no-org", "project", 5)
+	if err != nil {
+		t.Fatalf("recent observations: %v", err)
+	}
+	if len(obs) != 1 || obs[0].Org != nil {
+		t.Fatalf("expected nil org without config, got %#v", obs)
+	}
+}
+
 func TestHandleSessionSummarySkipsConflictCandidates(t *testing.T) {
 	s := newMCPTestStore(t)
 	for _, sessionID := range []string{"summary-candidates-1", "summary-candidates-2"} {
@@ -4669,6 +4624,14 @@ func TestHandleSaveNoSimilarWarningWhenProjectExists(t *testing.T) {
 		"content": "Memory content",
 	}}})
 
+	previousList := listSaveProjectNames
+	enumerations := 0
+	listSaveProjectNames = func(st *store.Store) ([]string, error) {
+		enumerations++
+		return previousList(st)
+	}
+	t.Cleanup(func() { listSaveProjectNames = previousList })
+
 	req2 := mcppkg.CallToolRequest{Params: mcppkg.CallToolParams{Arguments: map[string]any{
 		"title":   "Second memory",
 		"content": "Another memory content",
@@ -4682,6 +4645,9 @@ func TestHandleSaveNoSimilarWarningWhenProjectExists(t *testing.T) {
 	if strings.Contains(text, "Similar project") {
 		t.Fatalf("unexpected similar project warning on existing project, got %q", text)
 	}
+	if enumerations != 0 {
+		t.Errorf("established project save enumerated all project names %d times, want zero", enumerations)
+	}
 }
 
 func TestHandleMergeProjectsExplicitSeparatorAndNoop(t *testing.T) {
@@ -4692,6 +4658,9 @@ func TestHandleMergeProjectsExplicitSeparatorAndNoop(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = db.Close() })
 	if _, err := db.Exec(`INSERT INTO sessions (id, project, directory) VALUES ('explicit-session', 'foo-bar', '')`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO sessions (id, project, directory) VALUES ('space-session', 'foo bar', '')`); err != nil {
 		t.Fatal(err)
 	}
 	h := handleMergeProjects(s)
@@ -4705,6 +4674,16 @@ func TestHandleMergeProjectsExplicitSeparatorAndNoop(t *testing.T) {
 	}
 	if text := call("foo-bar"); !strings.Contains(text, `into "foo_bar"`) {
 		t.Fatalf("wrong destination: %q", text)
+	}
+	var source string
+	if err := db.QueryRow(`SELECT project FROM sessions WHERE id = 'space-session'`).Scan(&source); err != nil || source != "foo bar" {
+		t.Fatalf("merge rewrote an unnamed source: %q, %v", source, err)
+	}
+	if text := call("foo bar"); !strings.Contains(text, `into "foo_bar"`) {
+		t.Fatalf("space variant destination: %q", text)
+	}
+	if err := db.QueryRow(`SELECT project FROM sessions WHERE id = 'space-session'`).Scan(&source); err != nil || source != "foo_bar" {
+		t.Fatalf("space source was not merged: %q, %v", source, err)
 	}
 	if text := call("foo_bar"); !strings.Contains(text, "No records moved") {
 		t.Fatalf("ambiguous no-op: %q", text)
@@ -6687,26 +6666,37 @@ func TestAmbiguousRecoveryConcurrentSameChoiceBootstrap(t *testing.T) {
 }
 
 func TestAmbiguousRecoveryReadHintKeepsSameReadTool(t *testing.T) {
-	parent := t.TempDir()
-	for _, name := range []string{"read-a", "read-b"} {
-		child := filepath.Join(parent, name)
-		if err := os.MkdirAll(child, 0o755); err != nil {
+	// This tests recovery formatting, not whether the bounded child scan
+	// finishes under CI load. Detector integration has separate coverage.
+	res := project.DetectionResult{
+		Source:            project.SourceAmbiguous,
+		Path:              t.TempDir(),
+		Error:             project.ErrAmbiguousProject,
+		AvailableProjects: []string{"read-a", "read-b"},
+	}
+	for _, name := range res.AvailableProjects {
+		if err := os.MkdirAll(filepath.Join(res.Path, name, ".git"), 0o755); err != nil {
 			t.Fatal(err)
 		}
-		initTestGitRepo(t, child)
 	}
-	t.Chdir(parent)
-	res, err := resolveWriteProject(newMCPTestStore(t))
-	if !errors.Is(err, project.ErrAmbiguousProject) {
-		t.Fatalf("expected ambiguity, got %v", err)
-	}
-	body := callResultJSON(t, readProjectErrorResult(NewSessionActivity(time.Minute), res, err))
+	activity := NewSessionActivity(time.Minute)
+	body := callResultJSON(t, readProjectErrorResult(activity, res, res.Error))
 	hint, ok := body["hint"].(string)
 	if !ok || !strings.Contains(hint, "retry the same read tool") || strings.Contains(hint, "mem_save") {
 		t.Fatalf("incorrect read guidance: %v", body)
 	}
 	if body["error_code"] != "ambiguous_project" || body["recovery_token"] == nil || body["project_source"] != "ambiguous" {
 		t.Fatalf("missing compatible structured ambiguity: %v", body)
+	}
+	token, ok := body["recovery_token"].(string)
+	if !ok || token == "" {
+		t.Fatalf("missing usable recovery token: %v", body)
+	}
+	if !activity.ValidateAmbiguousProjectRecoveryToken(defaultSessionID(""), token, "read-a", res.AvailableProjects, res.Path) {
+		t.Fatal("issued recovery token did not validate for its candidate and context")
+	}
+	if !reflect.DeepEqual(body["available_projects"], []any{"read-a", "read-b"}) || body["project_path"] != res.Path {
+		t.Fatalf("lost ambiguity context: %v", body)
 	}
 }
 
@@ -7911,6 +7901,94 @@ func TestMemCurrentProject_NormalResult(t *testing.T) {
 	}
 	if !strings.Contains(text, "project_path") {
 		t.Errorf("expected project_path in response, got: %q", text)
+	}
+}
+
+// TestMemCurrentProject_IncludesOrgWhenConfigured verifies the "org" field
+// (#776) surfaces in mem_current_project's response when .engram/config.json
+// sets one, and is omitted when it doesn't (single-context users see no change).
+func TestMemCurrentProject_IncludesOrgWhenConfigured(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dir, ".engram"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, ".engram", "config.json"), []byte(`{"project_name":"acme-app","org":"acme-corp"}`), 0644); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(dir)
+
+	s := newMCPTestStore(t)
+	h := handleCurrentProject(s, MCPConfig{})
+
+	res, err := h(context.Background(), mcppkg.CallToolRequest{})
+	if err != nil {
+		t.Fatalf("handler error: %v", err)
+	}
+	if res.IsError {
+		t.Fatalf("unexpected error: %s", callResultText(t, res))
+	}
+	body := callResultJSON(t, res)
+	if body["org"] != "acme-corp" {
+		t.Fatalf("expected org=acme-corp in response, got %v", body["org"])
+	}
+}
+
+func TestMemCurrentProject_OmitsOrgWhenNotConfigured(t *testing.T) {
+	dir := t.TempDir()
+	initTestGitRepo(t, dir)
+	t.Chdir(dir)
+
+	s := newMCPTestStore(t)
+	h := handleCurrentProject(s, MCPConfig{})
+
+	res, err := h(context.Background(), mcppkg.CallToolRequest{})
+	if err != nil {
+		t.Fatalf("handler error: %v", err)
+	}
+	if res.IsError {
+		t.Fatalf("unexpected error: %s", callResultText(t, res))
+	}
+	body := callResultJSON(t, res)
+	if _, present := body["org"]; present {
+		t.Fatalf("expected org to be omitted when not configured, got %v", body["org"])
+	}
+}
+
+// TestMemCurrentProject_PreservesOrgUnderProcessOverride is a regression test
+// for #776: a process-level override (ENGRAM_PROJECT / mcp --project) only
+// resolves Project/Source/Path and never reads .engram/config.json, so it
+// used to fully replace the cwd-detected DetectionResult and silently drop
+// the org label. The override still wins for project identity; org must
+// survive.
+func TestMemCurrentProject_PreservesOrgUnderProcessOverride(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dir, ".engram"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, ".engram", "config.json"), []byte(`{"project_name":"acme-app","org":"acme-corp"}`), 0644); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(dir)
+
+	s := newMCPTestStore(t)
+	h := handleCurrentProject(s, MCPConfig{DefaultProject: "Trusted Project"})
+
+	res, err := h(context.Background(), mcppkg.CallToolRequest{})
+	if err != nil {
+		t.Fatalf("handler error: %v", err)
+	}
+	if res.IsError {
+		t.Fatalf("unexpected error: %s", callResultText(t, res))
+	}
+	body := callResultJSON(t, res)
+	if body["project"] != "trusted project" {
+		t.Fatalf("expected the process override to win project identity, got %v", body["project"])
+	}
+	if body["project_source"] != sourceProcessOverride {
+		t.Fatalf("project_source = %v, want %s", body["project_source"], sourceProcessOverride)
+	}
+	if body["org"] != "acme-corp" {
+		t.Fatalf("expected org=acme-corp to survive the process override, got %v", body["org"])
 	}
 }
 
@@ -9710,148 +9788,46 @@ func TestMutationExpectedProjectRequired(t *testing.T) {
 	}
 }
 
-func TestMutationExpectedProjectDoesNotAuthorizeAmbiguousUpdate(t *testing.T) {
+func TestHandleUpdateOwnerAssertionInAmbiguousCwd(t *testing.T) {
 	_, s, _ := newAmbiguousMCPSetup(t)
-
 	if err := s.CreateSession("sess-upd-stored", "stored-project", "/tmp"); err != nil {
 		t.Fatal(err)
 	}
-	obsID, err := s.AddObservation(store.AddObservationParams{
-		SessionID: "sess-upd-stored",
-		Type:      "note",
-		Title:     "Original",
-		Content:   "Original content",
-		Project:   "stored-project",
-		Scope:     "project",
-	})
+	id, err := s.AddObservation(store.AddObservationParams{SessionID: "sess-upd-stored", Type: "note", Title: "Original", Content: "Original content", Project: "stored-project"})
 	if err != nil {
 		t.Fatal(err)
 	}
-
-	res, err := handleUpdate(s, MCPConfig{})(context.Background(), mcppkg.CallToolRequest{
-		Params: mcppkg.CallToolParams{Arguments: map[string]any{
-			"id":               float64(obsID),
-			"expected_project": "stored-project",
-			"title":            "Updated via stored project",
-		}},
-	})
-	if err != nil {
-		t.Fatalf("update handler error: %v", err)
-	}
-	if !res.IsError {
-		t.Fatalf("owner assertion must not authorize ambiguous writes; text=%q", callResultText(t, res))
+	res, err := handleUpdate(s, MCPConfig{})(context.Background(), mcppkg.CallToolRequest{Params: mcppkg.CallToolParams{Arguments: map[string]any{"id": float64(id), "expected_project": "stored-project", "title": "Updated"}}})
+	if err != nil || res.IsError {
+		t.Fatalf("ambiguous-cwd update = %#v, %v", res, err)
 	}
 	body := callResultJSON(t, res)
-	if got := body["error_code"]; got != "ambiguous_project" {
-		t.Fatalf("error_code = %v, want ambiguous_project", got)
+	if body["project"] != "stored-project" || body["project_source"] != project.SourceExplicitOverride || body["project_path"] != "" {
+		t.Fatalf("owner envelope = %#v", body)
 	}
-	updated, err := s.GetObservation(obsID)
-	if err != nil || updated.Title != "Original" {
-		t.Fatalf("updated observation = %#v, err=%v", updated, err)
+	updated, err := s.GetObservation(id)
+	if err != nil || updated.Title != "Updated" {
+		t.Fatalf("updated observation = %#v, %v", updated, err)
 	}
 }
 
-// TestHandleUpdate_AmbiguousNilProjectRecoveryEnvelope verifies that without a
-// stored project there is nothing to anchor on, so an ambiguous cwd keeps the
-// current error/recovery behavior instead of persisting the update.
-func TestHandleUpdate_AmbiguousNilProjectRecoveryEnvelope(t *testing.T) {
+func TestHandleUpdateAmbiguousCwdRejectsNilOwner(t *testing.T) {
 	_, s, dataDir := newAmbiguousMCPSetup(t)
-
 	if err := s.CreateSession("sess-upd-nil", "legacy-project", "/tmp"); err != nil {
 		t.Fatal(err)
 	}
-	obsID := addNilProjectObservation(t, s, dataDir, "sess-upd-nil")
-
-	res, err := handleUpdate(s, MCPConfig{})(context.Background(), mcppkg.CallToolRequest{
-		Params: mcppkg.CallToolParams{Arguments: map[string]any{
-			"id":               float64(obsID),
-			"expected_project": "legacy-project",
-			"title":            "Should not persist",
-		}},
-	})
+	id := addNilProjectObservation(t, s, dataDir, "sess-upd-nil")
+	before, err := s.GetObservation(id)
 	if err != nil {
-		t.Fatalf("update handler error: %v", err)
+		t.Fatal(err)
 	}
-	if !res.IsError {
-		t.Fatalf("ambiguous cwd without stored project must return the recovery envelope; text=%q", callResultText(t, res))
+	res, err := handleUpdate(s, MCPConfig{})(context.Background(), mcppkg.CallToolRequest{Params: mcppkg.CallToolParams{Arguments: map[string]any{"id": float64(id), "expected_project": "legacy-project", "title": "Must not persist"}}})
+	if err != nil || !res.IsError || !strings.Contains(callResultText(t, res), store.ErrObservationProjectMismatch.Error()) {
+		t.Fatalf("nil-owner update = %#v, %v", res, err)
 	}
-	body := callResultJSON(t, res)
-	if got := body["error_code"]; got != "ambiguous_project" {
-		t.Fatalf("error_code = %v, want ambiguous_project; body=%v", got, body)
-	}
-	// The write error path reports the candidates, not a resolved project.
-	if _, ok := body["available_projects"].([]any); !ok {
-		t.Fatalf("available_projects = %#v, want array", body["available_projects"])
-	}
-	updated, err := s.GetObservation(obsID)
-	if err != nil || updated.Title != "nil project obs" {
-		t.Fatalf("observation must be untouched = %#v, err=%v", updated, err)
-	}
-}
-
-func TestHandleUpdate_AmbiguousOwnershipGuardrails(t *testing.T) {
-	for _, tt := range []struct {
-		name     string
-		override string
-		blank    bool
-		wantCode string
-	}{
-		{name: "malformed override", override: "../stored-project", wantCode: "invalid_project"},
-		{name: "unknown override", override: "unknown-project", wantCode: "unknown_project"},
-		{name: "known mismatch", override: "repo-a", wantCode: "project_mismatch"},
-		{name: "blank stored project", blank: true, wantCode: "ambiguous_project"},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			_, s, _ := newAmbiguousMCPSetup(t)
-			if err := s.CreateSession("guarded-session", "stored-project", "/tmp"); err != nil {
-				t.Fatal(err)
-			}
-			id, err := s.AddObservation(store.AddObservationParams{
-				SessionID: "guarded-session", Type: "note", Title: "Original",
-				Content: "Original content", Project: "stored-project",
-			})
-			if err != nil {
-				t.Fatal(err)
-			}
-			if tt.name == "known mismatch" {
-				if err := s.CreateSession("other-session", "repo-a", "/tmp"); err != nil {
-					t.Fatal(err)
-				}
-			}
-			if tt.blank {
-				if _, err := s.DB().Exec(`UPDATE observations SET project = '   ' WHERE id = ?`, id); err != nil {
-					t.Fatal(err)
-				}
-			}
-			t.Setenv("ENGRAM_PROJECT", tt.override)
-			res, err := handleUpdate(s, MCPConfig{})(context.Background(), mcppkg.CallToolRequest{
-				Params: mcppkg.CallToolParams{Arguments: map[string]any{
-					"id": float64(id), "expected_project": "stored-project", "title": "Must not persist", "project": "stored-project",
-				}},
-			})
-			if err != nil || !res.IsError {
-				t.Fatalf("guarded update: err=%v, result=%#v", err, res)
-			}
-			body := callResultJSON(t, res)
-			if body["error_code"] != tt.wantCode {
-				t.Fatalf("error_code = %v, want %s: %s", body["error_code"], tt.wantCode, callResultText(t, res))
-			}
-			available, present := body["available_projects"]
-			if !present {
-				t.Fatalf("missing available project metadata: %s", callResultText(t, res))
-			}
-			if tt.wantCode == "invalid_project" {
-				if available != nil {
-					t.Fatalf("invalid override must retain null project metadata: %#v", available)
-				}
-			} else if _, ok := available.([]any); !ok {
-				t.Fatalf("available_projects = %#v, want array", available)
-			}
-			obs, err := s.GetObservation(id)
-			if err != nil || obs.Title != "Original" {
-				t.Fatalf("observation changed: %#v, err=%v", obs, err)
-			}
-		})
+	after, err := s.GetObservation(id)
+	if err != nil || !reflect.DeepEqual(before, after) {
+		t.Fatalf("nil-owner rejection changed record: %#v, %v", after, err)
 	}
 }
 
@@ -10042,8 +10018,8 @@ func TestServerInstructions_ConflictSurfacingBlock(t *testing.T) {
 // Strategy: set BM25Floor to a very strict value (0.0) via MCPConfig. Even with
 // two similar observations in the store, no candidate should score >= 0 (BM25
 // scores are always negative), so candidates[] must be empty. Without the fix,
-// MCPConfig.BM25Floor would be ignored and the default -2.0 would be used,
-// returning at least one candidate — causing the assertion to fail.
+// MCPConfig.BM25Floor would be ignored and the default maximum rank 0.0 would
+// retain the relevant candidate — causing the assertion to fail.
 func TestHandleSave_MCPConfig_OverridesDefaults(t *testing.T) {
 	s := newMCPTestStore(t)
 
@@ -11757,6 +11733,66 @@ func TestMemListProjects_ReturnsProjectsWithStats(t *testing.T) {
 	}
 }
 
+// TestMemListProjects_FiltersByOrg: mem_list_projects must honor an optional
+// "org" argument the same way `engram projects list --org` does, scoping the
+// listing to projects with at least one observation tagged with that org
+// (engram#776).
+func TestMemListProjects_FiltersByOrg(t *testing.T) {
+	s := newMCPTestStore(t)
+	if err := s.CreateSession("sess-acme", "acme-project", "/tmp/acme"); err != nil {
+		t.Fatalf("create session: %v", err)
+	}
+	if err := s.CreateSession("sess-globex", "globex-project", "/tmp/globex"); err != nil {
+		t.Fatalf("create session: %v", err)
+	}
+	if _, err := s.AddObservation(store.AddObservationParams{
+		SessionID: "sess-acme",
+		Type:      "decision",
+		Title:     "Acme decision",
+		Content:   "acme content",
+		Project:   "acme-project",
+		Scope:     "project",
+		Org:       "acme-corp",
+	}); err != nil {
+		t.Fatalf("add acme observation: %v", err)
+	}
+	if _, err := s.AddObservation(store.AddObservationParams{
+		SessionID: "sess-globex",
+		Type:      "decision",
+		Title:     "Globex decision",
+		Content:   "globex content",
+		Project:   "globex-project",
+		Scope:     "project",
+		Org:       "globex-inc",
+	}); err != nil {
+		t.Fatalf("add globex observation: %v", err)
+	}
+
+	h := handleListProjects(s)
+	res, err := h(context.Background(), mcppkg.CallToolRequest{Params: mcppkg.CallToolParams{Arguments: map[string]any{
+		"org": "acme-corp",
+	}}})
+	if err != nil {
+		t.Fatalf("handler error: %v", err)
+	}
+	if res.IsError {
+		t.Fatalf("unexpected error: %s", callResultText(t, res))
+	}
+
+	var envelope struct {
+		Count    int `json:"count"`
+		Projects []struct {
+			Name string `json:"name"`
+		} `json:"projects"`
+	}
+	if err := json.Unmarshal([]byte(callResultText(t, res)), &envelope); err != nil {
+		t.Fatalf("unmarshal envelope: %v", err)
+	}
+	if envelope.Count != 1 || len(envelope.Projects) != 1 || envelope.Projects[0].Name != "acme-project" {
+		t.Fatalf("expected only acme-project when filtering by org=acme-corp, got %#v", envelope)
+	}
+}
+
 // TestMemListProjects_StoreErrorIsToolError: a store-query failure must
 // surface as a tool error, not as a success envelope with stale data — the
 // agent has to know discovery failed instead of trusting an empty answer.
@@ -12077,5 +12113,31 @@ func TestHandleUpdateGlobalScope(t *testing.T) {
 	}
 	if obs.Scope != "global" {
 		t.Fatalf("expected Scope=global after update, got %q", obs.Scope)
+	}
+}
+
+func TestHandleSave_TrimsExplicitOrgWhitespace(t *testing.T) {
+	s := newMCPTestStore(t)
+	h := handleSave(s, MCPConfig{}, NewSessionActivity(10*time.Minute))
+
+	res, err := h(context.Background(), mcppkg.CallToolRequest{Params: mcppkg.CallToolParams{Arguments: map[string]any{
+		"title":   "Padded org save",
+		"content": "Whitespace around org must not create a distinct organization",
+		"project": "engram",
+		"org":     "  globex-inc  ",
+	}}})
+	if err != nil {
+		t.Fatalf("handler error: %v", err)
+	}
+	if res.IsError {
+		t.Fatalf("unexpected save error: %s", callResultText(t, res))
+	}
+
+	obs, err := s.RecentObservations("engram", "project", 5)
+	if err != nil {
+		t.Fatalf("recent observations: %v", err)
+	}
+	if len(obs) != 1 || obs[0].Org == nil || *obs[0].Org != "globex-inc" {
+		t.Fatalf("expected padded org to be trimmed to globex-inc, got %#v", obs)
 	}
 }

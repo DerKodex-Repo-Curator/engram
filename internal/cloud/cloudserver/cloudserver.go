@@ -11,6 +11,8 @@ import (
 	"strings"
 	"time"
 
+	"golang.org/x/mod/semver"
+
 	cloudauth "github.com/Gentleman-Programming/engram/v3/internal/cloud/auth"
 	"github.com/Gentleman-Programming/engram/v3/internal/cloud/chunkcodec"
 	"github.com/Gentleman-Programming/engram/v3/internal/cloud/cloudstore"
@@ -76,7 +78,7 @@ type CloudServer struct {
 	principalState      principalStateStore
 	adminIdentity       AdminIdentityStore
 	managedHasher       *cloudauth.ManagedTokenHasher
-	dashboardScope      func([]string) (dashboard.DashboardStore, error)
+	dashboardScope      func(context.Context, []string) (dashboard.DashboardStore, error)
 	dashboardSessionKey []byte
 	dashboardAdmin      string
 	port                int
@@ -84,7 +86,10 @@ type CloudServer struct {
 	maxPushBodyBytes    int64
 	mux                 *http.ServeMux
 	syncStatus          dashboard.SyncStatusProvider
-	listenAndServe      func(addr string, handler http.Handler) error
+	// version is the optional running build identifier surfaced in the
+	// dashboard chrome (Layout footer + LoginPage). An empty identifier is
+	// displayed as "version unknown" on both surfaces.
+	version string
 }
 
 const defaultHost = "127.0.0.1"
@@ -179,6 +184,33 @@ func WithMaxPushBodyBytes(limit int64) Option {
 	}
 }
 
+// WithVersion sets the build identifier (e.g. ldflags-injected semver) that
+// the dashboard chrome surfaces in the Layout footer and the LoginPage so
+// operators can confirm the running build from the browser alone. The stored
+// value is already display-ready, because MountConfig.Version is rendered
+// verbatim: a semver build carries exactly one leading "v" whichever shape
+// reached us ("v1.20.3" and "1.20.3" both display as "v1.20.3"), while a
+// non-semver build identifier such as "dev" is preserved as-is so a local
+// build is never mislabelled "vdev". Empty and whitespace-only values stay
+// empty; the chrome presents those builds as "version unknown".
+func WithVersion(version string) Option {
+	return func(s *CloudServer) {
+		s.version = displayVersion(version)
+	}
+}
+
+// displayVersion maps a raw build identifier onto its dashboard display form.
+func displayVersion(version string) string {
+	trimmed := strings.TrimSpace(version)
+	if semver.IsValid(trimmed) {
+		return trimmed
+	}
+	if semver.IsValid("v" + trimmed) {
+		return "v" + trimmed
+	}
+	return trimmed
+}
+
 func New(store ChunkStore, authSvc Authenticator, port int, opts ...Option) *CloudServer {
 	s := &CloudServer{
 		store:            store,
@@ -191,7 +223,6 @@ func New(store ChunkStore, authSvc Authenticator, port int, opts ...Option) *Clo
 			ReasonCode:    constants.ReasonTransportFailed,
 			ReasonMessage: "sync status provider is unavailable",
 		}},
-		listenAndServe: http.ListenAndServe,
 	}
 	if resolver, ok := authSvc.(principalResolver); ok {
 		s.principalAuth = resolver
@@ -209,14 +240,18 @@ func New(store ChunkStore, authSvc Authenticator, port int, opts ...Option) *Clo
 	return s
 }
 
-func (s *CloudServer) Start() error {
-	host := strings.TrimSpace(s.host)
-	if host == "" {
-		host = defaultHost
+func (s *CloudServer) Start(startup *StartupListener) error {
+	addr := cloudListenAddress(s.host, s.port)
+	if startup.addr != addr {
+		return fmt.Errorf("cloud server address %s differs from startup listener %s (bound to %s)", addr, startup.addr, startup.Addr())
 	}
-	addr := fmt.Sprintf("%s:%d", host, s.port)
+	if err := startup.publish(s.Handler()); err != nil {
+		return err
+	}
 	log.Printf("[engram-cloud] listening on %s", addr)
-	return s.listenAndServe(addr, s.Handler())
+	ctx := startup.InitializationContext()
+	<-ctx.Done()
+	return context.Cause(ctx)
 }
 
 func (s *CloudServer) Handler() http.Handler {
@@ -235,6 +270,9 @@ func (s *CloudServer) pushBodyLimit() int64 {
 
 func (s *CloudServer) routes() {
 	s.mux = http.NewServeMux()
+	s.mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "/dashboard/", http.StatusFound)
+	})
 	s.mux.HandleFunc("GET /health", s.handleHealth)
 	var dashboardStore dashboard.DashboardStore
 	if store, ok := s.store.(dashboard.DashboardStore); ok {
@@ -294,6 +332,7 @@ func (s *CloudServer) routes() {
 		ManagedUsers:      managedUsersStore,
 		MaxLoginBodyBytes: maxDashboardLoginBodyBytes,
 		StatusProvider:    s.syncStatus,
+		Version:           s.version,
 	})
 	s.mux.HandleFunc("GET /dashboard/bootstrap", s.handleDashboardBootstrapPage)
 	s.mux.HandleFunc("POST /dashboard/bootstrap", s.handleDashboardBootstrapSubmit)
@@ -354,9 +393,9 @@ func (s *CloudServer) dashboardStoreForRequest(store dashboard.DashboardStore) f
 		}
 		var view dashboard.DashboardStore
 		if s.dashboardScope != nil {
-			view, err = s.dashboardScope(projects)
+			view, err = s.dashboardScope(r.Context(), projects)
 		} else if cloudStore, ok := s.store.(*cloudstore.CloudStore); ok {
-			view, err = cloudStore.DashboardStoreForProjects(projects)
+			view, err = cloudStore.DashboardStoreForProjectsContext(r.Context(), projects)
 		} else {
 			return nil, errors.New("managed dashboard scoped store is not configured")
 		}
@@ -800,7 +839,7 @@ func (s *CloudServer) handlePushChunk(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	if err := s.store.WriteChunk(r.Context(), project, computedChunkID, req.CreatedBy, clientCreatedAt, normalizedData); err != nil {
+	if err := s.store.WriteChunk(managedChunkSubmissionContext(r.Context()), project, computedChunkID, req.CreatedBy, clientCreatedAt, normalizedData); err != nil {
 		if errors.Is(err, cloudstore.ErrChunkConflict) {
 			writeActionableError(w, http.StatusConflict, constants.UpgradeErrorClassRepairable, constants.UpgradeErrorCodeChunkConflict, fmt.Sprintf("write chunk: %v", err))
 			return
@@ -950,8 +989,8 @@ func validateDirectChunkArrayEntries(chunk engramsync.ChunkData) error {
 func validateChunkSessionReferences(chunk engramsync.ChunkData, knownSessionIDs map[string]struct{}) error {
 	chunkSessionIDs := make(map[string]struct{}, len(chunk.Sessions))
 	for i, session := range chunk.Sessions {
-		sessionID := strings.TrimSpace(session.ID)
-		if sessionID == "" {
+		sessionID := session.ID
+		if strings.TrimSpace(sessionID) == "" {
 			return fmt.Errorf("sessions[%d].id is required", i)
 		}
 		chunkSessionIDs[sessionID] = struct{}{}
@@ -966,11 +1005,11 @@ func validateChunkSessionReferences(chunk engramsync.ChunkData, knownSessionIDs 
 		if err := decodeSyncMutationPayload(mutation.Payload, &body); err != nil {
 			return fmt.Errorf("mutations[%d] invalid payload: %w", i, err)
 		}
-		sessionID := strings.TrimSpace(body.ID)
-		if sessionID == "" {
-			sessionID = strings.TrimSpace(mutation.EntityKey)
+		sessionID := body.ID
+		if strings.TrimSpace(sessionID) == "" {
+			sessionID = mutation.EntityKey
 		}
-		if sessionID == "" {
+		if strings.TrimSpace(sessionID) == "" {
 			return fmt.Errorf("mutations[%d].payload.id is required for session upsert", i)
 		}
 		chunkSessionIDs[sessionID] = struct{}{}
@@ -985,8 +1024,8 @@ func validateChunkSessionReferences(chunk engramsync.ChunkData, knownSessionIDs 
 	}
 
 	for i, observation := range chunk.Observations {
-		sessionID := strings.TrimSpace(observation.SessionID)
-		if sessionID == "" {
+		sessionID := observation.SessionID
+		if strings.TrimSpace(sessionID) == "" {
 			return fmt.Errorf("observations[%d].session_id is required", i)
 		}
 		if !hasSession(sessionID) {
@@ -995,8 +1034,8 @@ func validateChunkSessionReferences(chunk engramsync.ChunkData, knownSessionIDs 
 	}
 
 	for i, prompt := range chunk.Prompts {
-		sessionID := strings.TrimSpace(prompt.SessionID)
-		if sessionID == "" {
+		sessionID := prompt.SessionID
+		if strings.TrimSpace(sessionID) == "" {
 			return fmt.Errorf("prompts[%d].session_id is required", i)
 		}
 		if !hasSession(sessionID) {
@@ -1014,8 +1053,8 @@ func validateChunkSessionReferences(chunk engramsync.ChunkData, knownSessionIDs 
 		if err := decodeSyncMutationPayload(mutation.Payload, &body); err != nil {
 			return fmt.Errorf("mutations[%d] invalid payload: %w", i, err)
 		}
-		sessionID := strings.TrimSpace(body.SessionID)
-		if mutation.Op == store.SyncOpUpsert && sessionID == "" {
+		sessionID := body.SessionID
+		if mutation.Op == store.SyncOpUpsert && strings.TrimSpace(sessionID) == "" {
 			return fmt.Errorf("mutations[%d].payload.session_id is required for upsert", i)
 		}
 		if mutation.Op == store.SyncOpUpsert && !hasSession(sessionID) {

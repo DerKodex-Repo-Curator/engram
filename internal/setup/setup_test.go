@@ -19,6 +19,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -48,12 +49,15 @@ func resetSetupSeams(t *testing.T) {
 	oldLookPathFn := lookPathFn
 	oldRunCommand := runCommand
 	oldRunCommandWithContext := runCommandWithContext
+	oldRunClaudeProfileCommand := runClaudeProfileCommand
+	runClaudeProfileCommand = func(_ time.Duration, name string, args ...string) ([]byte, error) { return runCommand(name, args...) }
 	oldStatFn := statFn
 	oldLstatFn := lstatFn
 	oldOpenCodeReadFile := openCodeReadFile
 	oldOpenCodeWriteFileFn := openCodeWriteFileFn
 	oldReadFileFn := readFileFn
 	oldWriteFileFn := writeFileFn
+	oldWriteMCPOnlyTemp := writeMCPOnlyTemp
 	oldJSONMarshalFn := jsonMarshalFn
 	oldJSONMarshalIndentFn := jsonMarshalIndentFn
 	oldInjectOpenCodeMCPFn := injectOpenCodeMCPFn
@@ -75,12 +79,14 @@ func resetSetupSeams(t *testing.T) {
 		lookPathFn = oldLookPathFn
 		runCommand = oldRunCommand
 		runCommandWithContext = oldRunCommandWithContext
+		runClaudeProfileCommand = oldRunClaudeProfileCommand
 		statFn = oldStatFn
 		lstatFn = oldLstatFn
 		openCodeReadFile = oldOpenCodeReadFile
 		openCodeWriteFileFn = oldOpenCodeWriteFileFn
 		readFileFn = oldReadFileFn
 		writeFileFn = oldWriteFileFn
+		writeMCPOnlyTemp = oldWriteMCPOnlyTemp
 		jsonMarshalFn = oldJSONMarshalFn
 		jsonMarshalIndentFn = oldJSONMarshalIndentFn
 		injectOpenCodeMCPFn = oldInjectOpenCodeMCPFn
@@ -649,11 +655,14 @@ func TestRemoveTopLevelTOMLKeyWhitespace(t *testing.T) {
 				preserved := key + "_extra = \"keep\"\nother = \"keep\"\n[profile]\n" + key + "\t= \"table value\"\n"
 				input := "\ufeff" + key + whitespace + "= \"legacy\"\n" + preserved
 				want := "\ufeff" + preserved
-				got := removeTopLevelTOMLKey(input, key)
+				got, err := removeTopLevelTOMLKey(input, key)
+				if err != nil {
+					t.Fatal(err)
+				}
 				if got != want {
 					t.Fatalf("got %q, want %q", got, want)
 				}
-				if again := removeTopLevelTOMLKey(got, key); again != got {
+				if again, err := removeTopLevelTOMLKey(got, key); err != nil || again != got {
 					t.Fatalf("not idempotent: %q", again)
 				}
 			})
@@ -816,7 +825,7 @@ func TestInstallPiInstallsPackagesAndWritesConfig(t *testing.T) {
 	}
 	// Pi >= 0.99.0 ships built-in MCP and an installed pi-mcp-adapter replaces it,
 	// so setup must never install the adapter.
-	wantCommands := []string{"pi install npm:gentle-engram@0.3.0"}
+	wantCommands := []string{"pi install npm:gentle-engram@0.9.0"}
 	if !reflect.DeepEqual(commands, wantCommands) {
 		t.Fatalf("unexpected pi install commands: got %#v want %#v", commands, wantCommands)
 	}
@@ -831,7 +840,7 @@ func TestInstallPiInstallsPackagesAndWritesConfig(t *testing.T) {
 	if err := json.Unmarshal(settingsRaw, &settings); err != nil {
 		t.Fatalf("parse settings: %v", err)
 	}
-	if want := []string{"npm:gentle-engram@0.3.0"}; !reflect.DeepEqual(settings.Packages, want) {
+	if want := []string{"npm:gentle-engram@0.9.0"}; !reflect.DeepEqual(settings.Packages, want) {
 		t.Fatalf("expected fresh settings packages %#v without pi-mcp-adapter, got %#v", want, settings.Packages)
 	}
 
@@ -852,7 +861,7 @@ func TestInstallPiPreservesExistingEngramMCPServer(t *testing.T) {
 	if err := os.MkdirAll(agentDir, 0755); err != nil {
 		t.Fatalf("mkdir agent dir: %v", err)
 	}
-	if err := os.WriteFile(settingsPath, []byte(`{"packages":["npm:existing","npm:gentle-engram@0.1.8","npm:gentle-engram@0.1.11","npm:gentle-engram@0.1.12","npm:gentle-engram@0.1.14","npm:gentle-engram@0.2.0","npm:gentle-engram@0.1.11","npm:pi-mcp-adapter"]}`), 0644); err != nil {
+	if err := os.WriteFile(settingsPath, []byte(`{"packages":["npm:existing","npm:gentle-engram@0.1.8","npm:gentle-engram@0.1.11","npm:gentle-engram@0.1.12","npm:gentle-engram@0.1.14","npm:gentle-engram@0.2.0","npm:gentle-engram@0.3.0","npm:gentle-engram@0.4.0","npm:gentle-engram@0.1.11","npm:pi-mcp-adapter"]}`), 0644); err != nil {
 		t.Fatalf("write settings: %v", err)
 	}
 	originalMCP := `{"mcpServers":{"engram":{"command":"custom-engram","args":["mcp"],"lifecycle":"eager"},"other":{"command":"other"}}}`
@@ -885,7 +894,7 @@ func TestInstallPiPreservesExistingEngramMCPServer(t *testing.T) {
 	if err := json.Unmarshal(settingsRaw, &settings); err != nil {
 		t.Fatalf("parse settings after install: %v", err)
 	}
-	wantPackages := []string{"npm:existing", "npm:pi-mcp-adapter", "npm:gentle-engram@0.3.0"}
+	wantPackages := []string{"npm:existing", "npm:pi-mcp-adapter", "npm:gentle-engram@0.9.0"}
 	if !reflect.DeepEqual(settings.Packages, wantPackages) {
 		t.Fatalf("expected settings packages to preserve unrelated entries and migrate legacy pins: got %#v want %#v", settings.Packages, wantPackages)
 	}
@@ -960,7 +969,7 @@ func TestWarnPiMCPConfigRejectsMalformedConfig(t *testing.T) {
 func TestEnsurePiPackageSettingsMigratesLegacyPackageIdempotently(t *testing.T) {
 	resetSetupSeams(t)
 	settingsPath := filepath.Join(t.TempDir(), "settings.json")
-	if err := os.WriteFile(settingsPath, []byte(`{"packages":["npm:existing","npm:gentle-engram@0.1.8","npm:gentle-engram@0.1.11","npm:gentle-engram@0.1.12","npm:gentle-engram@0.1.14","npm:gentle-engram@0.1.15","npm:gentle-engram@0.1.16","npm:gentle-engram@0.1.8","npm:pi-mcp-adapter"]}`), 0644); err != nil {
+	if err := os.WriteFile(settingsPath, []byte(`{"packages":["npm:existing","npm:gentle-engram@0.1.8","npm:gentle-engram@0.1.11","npm:gentle-engram@0.1.12","npm:gentle-engram@0.1.14","npm:gentle-engram@0.1.15","npm:gentle-engram@0.1.16","npm:gentle-engram@0.1.8","npm:gentle-engram@0.4.1","npm:gentle-engram@0.7.1","npm:gentle-engram@0.8.0","npm:pi-mcp-adapter"]}`), 0644); err != nil {
 		t.Fatalf("write settings: %v", err)
 	}
 
@@ -982,7 +991,7 @@ func TestEnsurePiPackageSettingsMigratesLegacyPackageIdempotently(t *testing.T) 
 	if err := json.Unmarshal(raw, &settings); err != nil {
 		t.Fatalf("parse migrated settings: %v", err)
 	}
-	wantPackages := []string{"npm:existing", "npm:pi-mcp-adapter", "npm:gentle-engram@0.3.0"}
+	wantPackages := []string{"npm:existing", "npm:pi-mcp-adapter", "npm:gentle-engram@0.9.0"}
 	if !reflect.DeepEqual(settings.Packages, wantPackages) {
 		t.Fatalf("unexpected migrated packages: got %#v want %#v", settings.Packages, wantPackages)
 	}
@@ -999,7 +1008,7 @@ func TestEnsurePiPackageSettingsMigratesLegacyPackageIdempotently(t *testing.T) 
 func TestEnsurePiPackageSettingsDoesNotAddMCPAdapter(t *testing.T) {
 	resetSetupSeams(t)
 	settingsPath := filepath.Join(t.TempDir(), "settings.json")
-	if err := os.WriteFile(settingsPath, []byte(`{"packages":["npm:existing","npm:gentle-engram@0.3.0"]}`), 0644); err != nil {
+	if err := os.WriteFile(settingsPath, []byte(`{"packages":["npm:existing","npm:gentle-engram@0.9.0"]}`), 0644); err != nil {
 		t.Fatalf("write settings: %v", err)
 	}
 	original, err := os.ReadFile(settingsPath)
@@ -1029,7 +1038,7 @@ func TestInstallPiCommandFailure(t *testing.T) {
 		return []byte("boom"), errors.New("exit 1")
 	}
 	_, err := Install("pi")
-	if err == nil || !strings.Contains(err.Error(), "install npm:gentle-engram@0.3.0") {
+	if err == nil || !strings.Contains(err.Error(), "install npm:gentle-engram@0.9.0") {
 		t.Fatalf("expected pi install error, got %v", err)
 	}
 }
@@ -1933,6 +1942,7 @@ func TestInstallClaudeCodeBranches(t *testing.T) {
 
 	t.Run("marketplace add hard failure", func(t *testing.T) {
 		resetSetupSeams(t)
+		useTestHome(t)
 		lookPathFn = func(string) (string, error) { return "claude", nil }
 		runCommand = func(string, ...string) ([]byte, error) {
 			return []byte("permission denied"), errors.New("exit 1")
@@ -1948,7 +1958,7 @@ func TestInstallClaudeCodeBranches(t *testing.T) {
 		resetSetupSeams(t)
 		home := useTestHome(t)
 		lookPathFn = func(string) (string, error) { return "claude", nil }
-		writeClaudeCodeUserMCPFn = func() error { return nil }
+		writeClaudeCodeUserMCPFn = func(claudeSetupRunner) error { return nil }
 		calls := 0
 		runCommand = func(_ string, args ...string) ([]byte, error) {
 			calls++
@@ -1987,8 +1997,9 @@ func TestInstallClaudeCodeBranches(t *testing.T) {
 
 	t.Run("install hard failure", func(t *testing.T) {
 		resetSetupSeams(t)
+		useTestHome(t)
 		lookPathFn = func(string) (string, error) { return "claude", nil }
-		writeClaudeCodeUserMCPFn = func() error { return nil }
+		writeClaudeCodeUserMCPFn = func(claudeSetupRunner) error { return nil }
 		calls := 0
 		runCommand = func(string, ...string) ([]byte, error) {
 			calls++
@@ -2010,7 +2021,7 @@ func TestInstallClaudeCodeBranches(t *testing.T) {
 			useTestHome(t)
 			lookPathFn = func(string) (string, error) { return "claude", nil }
 			mcpCalls := 0
-			writeClaudeCodeUserMCPFn = func() error { mcpCalls++; return nil }
+			writeClaudeCodeUserMCPFn = func(claudeSetupRunner) error { mcpCalls++; return nil }
 			var commands []string
 			runCommand = func(_ string, args ...string) ([]byte, error) {
 				commands = append(commands, strings.Join(args, " "))
@@ -2035,7 +2046,10 @@ func TestInstallClaudeCodeBranches(t *testing.T) {
 			resetSetupSeams(t)
 			useTestHome(t)
 			lookPathFn = func(string) (string, error) { return "claude", nil }
-			writeClaudeCodeUserMCPFn = func() error { t.Fatal("MCP registration must not run after update failure"); return nil }
+			writeClaudeCodeUserMCPFn = func(claudeSetupRunner) error {
+				t.Fatal("MCP registration must not run after update failure")
+				return nil
+			}
 			var commands []string
 			runCommand = func(_ string, args ...string) ([]byte, error) {
 				commands = append(commands, strings.Join(args, " "))
@@ -2067,7 +2081,7 @@ func TestInstallClaudeCodeBranches(t *testing.T) {
 		useTestHome(t)
 		lookPathFn = func(string) (string, error) { return "claude", nil }
 		runCommand = func(string, ...string) ([]byte, error) { return []byte("ok"), nil }
-		writeClaudeCodeUserMCPFn = func() error { return errors.New("disk full") }
+		writeClaudeCodeUserMCPFn = func(claudeSetupRunner) error { return errors.New("disk full") }
 
 		result, err := installClaudeCode()
 		if err != nil {
@@ -3305,7 +3319,10 @@ func TestGeminiAndCodexHelpersErrorPaths(t *testing.T) {
 			"command = \"other\"",
 		}, "\n")
 
-		output := upsertCodexEngramBlock(input, "/usr/local/bin/engram")
+		output, err := upsertCodexEngramBlock(input, "/usr/local/bin/engram")
+		if err != nil {
+			t.Fatal(err)
+		}
 		if strings.Count(output, "[mcp_servers.engram]") != 1 {
 			t.Fatalf("expected one engram block, got:\n%s", output)
 		}
@@ -3316,7 +3333,10 @@ func TestGeminiAndCodexHelpersErrorPaths(t *testing.T) {
 
 	t.Run("upsertCodexEngramBlock from empty content", func(t *testing.T) {
 		resetSetupSeams(t)
-		output := upsertCodexEngramBlock("\n\n", "engram")
+		output, err := upsertCodexEngramBlock("\n\n", "engram")
+		if err != nil {
+			t.Fatal(err)
+		}
 		if output != codexEngramBlock+"\n" {
 			t.Fatalf("unexpected output for empty content:\n%s", output)
 		}
@@ -3344,7 +3364,7 @@ func TestInstallRoutesForOpenCodeAndClaude(t *testing.T) {
 		useTestHome(t)
 		lookPathFn = func(string) (string, error) { return "claude", nil }
 		runCommand = func(string, ...string) ([]byte, error) { return []byte("ok"), nil }
-		writeClaudeCodeUserMCPFn = func() error { return nil }
+		writeClaudeCodeUserMCPFn = func(claudeSetupRunner) error { return nil }
 
 		result, err := Install("claude-code")
 		if err != nil {
@@ -3658,12 +3678,29 @@ func TestClaudeCodeUserPromptHookWithoutJQPreservesSessionStateAndNudge(t *testi
 	prompts := make(chan capturedPrompt, 8)
 	const cwd = "/workspace with space/mañana"
 	const project = "hook test?mañana"
+	var decisionRequests, promptRequests atomic.Int32
+	var invocationOutput [][2]string
+	defer func() {
+		if !t.Failed() {
+			return
+		}
+		t.Logf("no-jq fixture: OS=%s bash=%q controlled PATH=%q invocations=%d capture-decision requests=%d prompt POST requests=%d", runtime.GOOS, bashPath, pathDirs, len(invocationOutput), decisionRequests.Load(), promptRequests.Load())
+		for i, output := range invocationOutput {
+			for stream, text := range output {
+				if len(text) > 4096 {
+					text = text[:4096] + "…"
+				}
+				t.Logf("hook invocation %d %s: %q", i+1, []string{"stdout", "stderr"}[stream], text)
+			}
+		}
+	}()
 	const expectedPrompt = "quote \" slash \\ newline\nbmp Ω pair 😃 esc \x1b"
 	input := `{"cwd":"/workspace with space/mañana","session_id":"session-677","prompt":"quote \" slash \\ newline\nbmp \u03a9 pair \uD83D\uDE03 esc \u001b"}`
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/prompts/capture-decision":
+			decisionRequests.Add(1)
 			var request struct{ Source, Cwd, Content string }
 			if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
 				t.Errorf("decode capture decision: %v", err)
@@ -3682,6 +3719,7 @@ func TestClaudeCodeUserPromptHookWithoutJQPreservesSessionStateAndNudge(t *testi
 			observationProjects <- r.URL.Query().Get("project")
 			_, _ = w.Write([]byte(`[{"created_at":"2000-01-01T00:00:00Z"}]`))
 		case "/prompts":
+			promptRequests.Add(1)
 			body, err := io.ReadAll(r.Body)
 			var payload promptPayload
 			if err == nil {
@@ -3723,7 +3761,9 @@ func TestClaudeCodeUserPromptHookWithoutJQPreservesSessionStateAndNudge(t *testi
 		var stdout, stderr bytes.Buffer
 		cmd.Stdout = &stdout
 		cmd.Stderr = &stderr
-		if err := cmd.Run(); err != nil {
+		runErr := cmd.Run()
+		invocationOutput = append(invocationOutput, [2]string{stdout.String(), stderr.String()})
+		if runErr != nil {
 			stderrText := stderr.String()
 			if len(stderrText) > 4096 {
 				stderrText = stderrText[:4096] + "…"
@@ -3731,7 +3771,7 @@ func TestClaudeCodeUserPromptHookWithoutJQPreservesSessionStateAndNudge(t *testi
 			if ctx.Err() != nil {
 				t.Fatalf("user prompt hook timed out: %v\nstderr: %s", ctx.Err(), stderrText)
 			}
-			t.Fatalf("run user prompt hook without jq: %v\nstderr: %s", err, stderrText)
+			t.Fatalf("run user prompt hook without jq: %v\nstderr: %s", runErr, stderrText)
 		}
 		if strings.Contains(stderr.String(), "jq:") {
 			t.Fatalf("user prompt hook invoked jq without jq on PATH: %s", stderr.String())
@@ -3961,7 +4001,10 @@ func TestClaudeCodeUserPromptHookWithoutJQFirstSaveThresholdIsExact(t *testing.T
 	const sessionID = "session-first-save-boundary"
 	fixedNow := time.Date(2025, time.January, 1, 0, 0, 0, 0, time.UTC)
 	bashEnvPath := filepath.Join(t.TempDir(), "fixed-date.sh")
-	bashEnv := fmt.Sprintf(`date() {
+	bashEnv := fmt.Sprintf(`if [ "${ENGRAM_TEST_STDERR_WARNING:-}" = "true" ]; then
+  printf 'bash.exe: warning: could not find /tmp, please create!\n' >&2
+fi
+date() {
 case "$*" in
   "+%%s") printf '%%d\n' %d ;;
   *"2024-12-31 23:45:01"*) printf '%%d\n' %d ;;
@@ -3981,12 +4024,15 @@ esac
 	}
 
 	for _, tt := range []struct {
-		name      string
-		startedAt string
-		wantNudge bool
+		name          string
+		startedAt     string
+		wantNudge     bool
+		stderrWarning bool
 	}{
 		{name: "899 seconds", startedAt: "2024-12-31 23:45:01", wantNudge: false},
 		{name: "900 seconds", startedAt: "2024-12-31 23:45:00", wantNudge: true},
+		{name: "899 seconds with stderr warning", startedAt: "2024-12-31 23:45:01", wantNudge: false, stderrWarning: true},
+		{name: "900 seconds with stderr warning", startedAt: "2024-12-31 23:45:00", wantNudge: true, stderrWarning: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -4007,11 +4053,12 @@ esac
 				t.Fatalf("parse test server URL: %v", err)
 			}
 
-			env := withoutEnv(os.Environ(), "PATH", "TMPDIR", "BASH_ENV", "ENGRAM_PORT", "ENGRAM_CLAUDE_WINDOWS_BASH_SAFE_MODE", "ENGRAM_HOOK_MAX_TIME")
+			env := withoutEnv(os.Environ(), "PATH", "TMPDIR", "BASH_ENV", "ENGRAM_PORT", "ENGRAM_CLAUDE_WINDOWS_BASH_SAFE_MODE", "ENGRAM_HOOK_MAX_TIME", "ENGRAM_TEST_STDERR_WARNING")
 			env = append(env,
 				"PATH="+strings.Join(pathDirs, string(os.PathListSeparator)),
 				"TMPDIR="+t.TempDir(),
 				"BASH_ENV="+bashEnvPath,
+				"ENGRAM_TEST_STDERR_WARNING="+strconv.FormatBool(tt.stderrWarning),
 				"ENGRAM_PORT="+serverURL.Port(),
 				"ENGRAM_CLAUDE_WINDOWS_BASH_SAFE_MODE=0",
 				"ENGRAM_HOOK_MAX_TIME=1",
@@ -4021,14 +4068,22 @@ esac
 				cmd := exec.Command(bashPath, scriptPath)
 				cmd.Env = env
 				cmd.Stdin = strings.NewReader(`{"cwd":"/workspace","session_id":"` + sessionID + `"}`)
-				output, err := cmd.CombinedOutput()
-				if err != nil {
-					t.Fatalf("run user prompt hook without jq: %v\noutput: %s", err, output)
+				var stdout, stderr bytes.Buffer
+				cmd.Stdout = &stdout
+				cmd.Stderr = &stderr
+				if err := cmd.Run(); err != nil {
+					t.Fatalf("run user prompt hook without jq: %v\nstdout: %s\nstderr: %s", err, stdout.String(), stderr.String())
 				}
-				if !json.Valid(output) {
-					t.Fatalf("user prompt hook emitted invalid JSON %q", output)
+				if !json.Valid(stdout.Bytes()) {
+					t.Fatalf("user prompt hook emitted invalid JSON %q\nstderr: %s", stdout.String(), stderr.String())
 				}
-				return string(output)
+				if tt.stderrWarning && !strings.Contains(stderr.String(), "bash.exe: warning: could not find /tmp, please create!\n") {
+					t.Fatalf("controlled warning missing from stderr: %q", stderr.String())
+				}
+				if stderr.Len() > 0 {
+					t.Logf("user prompt hook stderr: %s", stderr.String())
+				}
+				return stdout.String()
 			}
 
 			runHook()
@@ -4334,7 +4389,8 @@ func TestClaudePreToolUseHookUsesWindowsPortableCommand(t *testing.T) {
 		Hooks map[string][]struct {
 			Matcher string `json:"matcher"`
 			Hooks   []struct {
-				Command string `json:"command"`
+				Command string   `json:"command"`
+				Args    []string `json:"args"`
 			} `json:"hooks"`
 		} `json:"hooks"`
 	}
@@ -4344,11 +4400,8 @@ func TestClaudePreToolUseHookUsesWindowsPortableCommand(t *testing.T) {
 
 	for _, entry := range cfg.Hooks["PreToolUse"] {
 		for _, hook := range entry.Hooks {
-			if hook.Command != "engram hook claude-pre-tool-use" {
+			if hook.Command != "engram" || !slices.Equal(hook.Args, []string{"hook", "claude-pre-tool-use"}) {
 				continue
-			}
-			if strings.ContainsAny(hook.Command, `/$`) || strings.Contains(strings.ToLower(hook.Command), "bash") {
-				t.Fatalf("PreToolUse command %q is not portable to Windows", hook.Command)
 			}
 			// Current manifest uses only JS-compatible literal alternatives and groups.
 			if !strings.HasPrefix(entry.Matcher, "^") || !strings.HasSuffix(entry.Matcher, "$") {
@@ -4374,7 +4427,7 @@ func TestClaudePreToolUseHookUsesWindowsPortableCommand(t *testing.T) {
 			return
 		}
 	}
-	t.Fatal("Claude PreToolUse manifest is missing the portable core hook command")
+	t.Fatal("Claude PreToolUse manifest is missing the exec-form core hook command")
 }
 
 func TestClaudeCodeUserPromptSubmitHookTimeout(t *testing.T) {
@@ -5322,7 +5375,7 @@ func TestEnsureClaudeCodeUserMCPUsesClaudeManagedUserConfig(t *testing.T) {
 		}
 		return nil, nil
 	}
-	if err := EnsureClaudeCodeUserMCP(); err != nil {
+	if err := ensureClaudeCodeUserMCP(runCommand); err != nil {
 		t.Fatalf("ensure absent registration: %v", err)
 	}
 	want := [][]string{{claude, "mcp", "add", "--transport", "stdio", "--scope", "user", "engram", "--", command, "mcp", "--tools=agent"}}
@@ -5362,7 +5415,7 @@ func TestEnsureClaudeCodeUserMCPConflictAndRecovery(t *testing.T) {
 
 	t.Run("exact match is a no-op", func(t *testing.T) {
 		_, calls := prepare(t, config(command))
-		if err := EnsureClaudeCodeUserMCP(); err != nil {
+		if err := ensureClaudeCodeUserMCP(runCommand); err != nil {
 			t.Fatalf("ensure exact entry: %v", err)
 		}
 		if len(*calls) != 0 {
@@ -5399,7 +5452,7 @@ func TestEnsureClaudeCodeUserMCPConflictAndRecovery(t *testing.T) {
 			}
 			contents := fmt.Sprintf(`{"mcpServers":{"engram":{%s%s}}}`, tc.typeJSON, fmt.Sprintf(entry, entryCommand))
 			path, calls := prepare(t, contents)
-			err := EnsureClaudeCodeUserMCP()
+			err := ensureClaudeCodeUserMCP(runCommand)
 			wantError := "conflict"
 			if tc.name == "malformed type" {
 				wantError = "parse"
@@ -5417,7 +5470,7 @@ func TestEnsureClaudeCodeUserMCPConflictAndRecovery(t *testing.T) {
 	t.Run("mismatch is not clobbered", func(t *testing.T) {
 		path, calls := prepare(t, config(`C:\Custom\engram.exe`))
 		before, _ := os.ReadFile(path)
-		err := EnsureClaudeCodeUserMCP()
+		err := ensureClaudeCodeUserMCP(runCommand)
 		after, _ := os.ReadFile(path)
 		if err == nil || !strings.Contains(err.Error(), "conflict") || len(*calls) != 0 || string(before) != string(after) {
 			t.Fatalf("error=%v calls=%#v config changed=%t", err, *calls, string(before) != string(after))
@@ -5426,7 +5479,7 @@ func TestEnsureClaudeCodeUserMCPConflictAndRecovery(t *testing.T) {
 
 	t.Run("malformed config fails closed", func(t *testing.T) {
 		_, calls := prepare(t, "{")
-		err := EnsureClaudeCodeUserMCP()
+		err := ensureClaudeCodeUserMCP(runCommand)
 		if err == nil || !strings.Contains(err.Error(), "parse") || len(*calls) != 0 {
 			t.Fatalf("error=%v calls=%#v", err, *calls)
 		}
@@ -5434,7 +5487,7 @@ func TestEnsureClaudeCodeUserMCPConflictAndRecovery(t *testing.T) {
 
 	t.Run("postcheck failure rolls back", func(t *testing.T) {
 		_, calls := prepare(t, "")
-		err := EnsureClaudeCodeUserMCP()
+		err := ensureClaudeCodeUserMCP(runCommand)
 		if err == nil || !strings.Contains(err.Error(), "verify") {
 			t.Fatalf("error = %v", err)
 		}
@@ -5456,7 +5509,7 @@ func TestEnsureClaudeCodeUserMCPConflictAndRecovery(t *testing.T) {
 			}
 			return nil, nil
 		}
-		err := EnsureClaudeCodeUserMCP()
+		err := ensureClaudeCodeUserMCP(runCommand)
 		if err == nil || !strings.Contains(err.Error(), "verify") || !strings.Contains(err.Error(), "rollback denied") {
 			t.Fatalf("error = %v", err)
 		}
@@ -5483,7 +5536,7 @@ func TestEnsureClaudeCodeUserMCPConflictAndRecovery(t *testing.T) {
 					}
 					return nil, errors.New("already exists")
 				}
-				err := EnsureClaudeCodeUserMCP()
+				err := ensureClaudeCodeUserMCP(runCommand)
 				if tc.want == "" && err != nil {
 					t.Fatalf("error = %v, want nil", err)
 				}
@@ -5521,7 +5574,7 @@ func TestClaudeCodeUserMCPPathUsesClaudeJSONLocations(t *testing.T) {
 			t.Fatal("exact overridden config must not locate Claude")
 			return "", nil
 		}
-		if err := EnsureClaudeCodeUserMCP(); err != nil {
+		if err := ensureClaudeCodeUserMCP(runCommand); err != nil {
 			t.Fatalf("ensure overridden exact config: %v", err)
 		}
 	})

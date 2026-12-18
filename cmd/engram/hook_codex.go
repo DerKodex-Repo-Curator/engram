@@ -15,10 +15,18 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	projectpkg "github.com/Gentleman-Programming/engram/v3/internal/project"
 )
 
 // All prompt work shares this deadline; Codex kills hooks at 2s.
 const codexUserPromptDeadline = 1500 * time.Millisecond
+
+// The compact hook has 10s, including project lookup (up to 2s), prior context
+// (up to 3s), and process startup and output.
+const codexCompactionResolveDeadline = 3 * time.Second
+
+const corePromptBootstrap = "Engram core is active. Use mem_context only when prior context is missing or insufficient. Discover individual tools as needed."
 const codexToolSearchMessage = "CRITICAL FIRST ACTION — Execute this ToolSearch NOW before responding to the user:\nselect:mcp__engram__mem_save,mcp__engram__mem_search,mcp__engram__mem_context,mcp__engram__mem_session_summary,mcp__engram__mem_session_start,mcp__engram__mem_session_end,mcp__engram__mem_get_observation,mcp__engram__mem_suggest_topic_key,mcp__engram__mem_capture_passive,mcp__engram__mem_save_prompt,mcp__engram__mem_update,mcp__engram__mem_current_project,mcp__engram__mem_judge\n\nAfter loading tools, call mem_context to check for prior session history before responding."
 
 type codexPromptInput struct {
@@ -61,7 +69,11 @@ func runCodexUserPromptSubmit(input []byte, baseURL, stateDir string, now func()
 	first := codexFirstPrompt(loaded)
 	fallback := []byte("{}")
 	if first {
-		fallback = codexMessage(codexToolSearchMessage)
+		if os.Getenv("ENGRAM_PROFILE") == "core" {
+			fallback = codexMessage(corePromptBootstrap)
+		} else {
+			fallback = codexMessage(codexToolSearchMessage)
+		}
 	}
 	if !valid || strings.TrimSpace(in.CWD) == "" || baseURL == "" {
 		return fallback
@@ -70,14 +82,11 @@ func runCodexUserPromptSubmit(input []byte, baseURL, stateDir string, now func()
 	ctx, cancel := context.WithTimeout(context.Background(), codexUserPromptDeadline)
 	defer cancel()
 	_, client := hookEndpointClient(baseURL)
-	var authority json.RawMessage
-	if !codexJSON(ctx, client, http.MethodGet, baseURL+"/project/current?cwd="+url.QueryEscape(in.CWD), nil, &authority) {
-		return fallback
-	}
-	project, authorized := codexProjectAuthority(authority)
+	selection, authorized := codexHookProject(ctx, client, baseURL, in.SessionID, in.CWD)
 	if !authorized {
 		return fallback
 	}
+	project := selection.name
 	effective := codexRuntimeAt(ctx, client, baseURL, in.SessionID, in.CWD, project, "resolve")
 	if effective == "" {
 		return fallback
@@ -143,11 +152,13 @@ func codexContinuation(id, host string) bool {
 	return n != "" && strings.IndexFunc(n, func(r rune) bool { return r < '0' || r > '9' }) < 0
 }
 
-func codexRegisterAt(ctx context.Context, client *http.Client, base, host, cwd, project string) string {
+func codexRegisterAt(ctx context.Context, client *http.Client, base, host, cwd string, selection hookProjectSelection) string {
 	if strings.TrimSpace(host) == "" {
 		return ""
 	}
-	body, _ := json.Marshal(map[string]any{"id": host, "directory": cwd, "project": project, "resume": true})
+	registration := selection.registrationFields(host, cwd)
+	registration["resume"] = true
+	body, _ := json.Marshal(registration)
 	request, err := http.NewRequestWithContext(ctx, http.MethodPost, base+"/sessions", strings.NewReader(string(body)))
 	if err != nil {
 		return ""
@@ -165,78 +176,203 @@ func codexRegisterAt(ctx context.Context, client *http.Client, base, host, cwd, 
 	return codexAcknowledgedID(fields, host, true)
 }
 
+const codexCoreUpgradeReason = "Engram core lacks runtime session resolution. Upgrade the core to match the CLI, then manually restart the running Engram server and start a new Codex session."
+const codexSessionNotRegisteredReason = "Codex host session is not registered; start a new Codex session to register it"
+
 func codexRuntimeAt(ctx context.Context, client *http.Client, base, host, cwd, project, operation string) string {
-	body, _ := json.Marshal(map[string]string{"id": host, "directory": cwd, "project": project})
+	id, _ := codexRuntimeResult(ctx, client, base, host, cwd, project, operation)
+	return id
+}
+
+func codexRuntimeResult(ctx context.Context, client *http.Client, base, host, cwd, project, operation string) (string, string) {
+	const failure = "Codex host session resolution could not be confirmed"
+	if operation == "resolve" {
+		var health struct {
+			Status       string          `json:"status"`
+			Service      string          `json:"service"`
+			Capabilities map[string]bool `json:"capabilities"`
+		}
+		if !codexJSON(ctx, client, http.MethodGet, base+"/health", nil, &health) || health.Status != "ok" || health.Service != "engram" {
+			return "", "Cannot confirm Engram core health response; check the server endpoint and connection"
+		}
+		if !health.Capabilities["runtime_session_resolution"] {
+			return "", codexCoreUpgradeReason
+		}
+	}
+	scope := map[string]string{"id": host, "directory": cwd, "project": project}
+	id, reason, conflict := codexRuntimeRequest(ctx, client, base, host, scope, operation)
+	if !conflict {
+		return id, reason
+	}
+	// Only a received scope-conflict rejection permits rebinding. Normal paths,
+	// transport uncertainty and unrelated errors never add a lookup or replay.
+	root, known, lookupErr := hookSessionOwnerProject(ctx, client, base, host)
+	mode := strings.TrimSpace(root.OwnershipMode)
+	if lookupErr != nil || !known || root.EndedAt == nil || strings.TrimSpace(root.Directory) == "" || (mode != "shared" && mode != "project_owned") {
+		return "", failure
+	}
+	// Keep the caller's project: project-owned foreign requests remain rejected,
+	// while shared roots retain their existing cross-project permissions.
+	scope["directory"], scope["ownership_mode"] = root.Directory, mode
+	id, reason, _ = codexRuntimeRequest(ctx, client, base, host, scope, operation)
+	return id, reason
+}
+
+func codexRuntimeRequest(ctx context.Context, client *http.Client, base, host string, scope map[string]string, operation string) (string, string, bool) {
+	const failure = "Codex host session resolution could not be confirmed"
+	body, _ := json.Marshal(scope)
 	request, err := http.NewRequestWithContext(ctx, http.MethodPost, base+"/runtime-sessions/"+operation, strings.NewReader(string(body)))
 	if err != nil {
-		return ""
+		return "", failure, false
 	}
 	request.Header.Set("Content-Type", "application/json")
 	response, err := client.Do(request)
 	if err != nil {
-		return ""
+		return "", failure, false
 	}
 	defer func() { _ = response.Body.Close() }()
 	var fields map[string]json.RawMessage
-	if response.StatusCode != http.StatusOK || json.NewDecoder(response.Body).Decode(&fields) != nil {
-		return ""
+	data, readErr := io.ReadAll(io.LimitReader(response.Body, 65537))
+	decodeErr := json.Unmarshal(data, &fields)
+	if readErr != nil || len(data) > 65536 {
+		return "", failure, false
+	}
+	if response.StatusCode == http.StatusNotFound && operation == "resolve" {
+		var message string
+		if decodeErr == nil && json.Unmarshal(fields["error"], &message) == nil && message == "sql: no rows in result set" {
+			return "", codexSessionNotRegisteredReason, false
+		}
+		// A plain HTTP 404 is an absent route, not a missing identity.
+		if decodeErr != nil && strings.TrimSpace(string(data)) == "404 page not found" {
+			return "", codexCoreUpgradeReason, false
+		}
+	}
+	if response.StatusCode == http.StatusConflict && decodeErr == nil {
+		var message string
+		if json.Unmarshal(fields["error"], &message) == nil && message == "runtime session scope conflict" {
+			return "", failure, true
+		}
+	}
+	if response.StatusCode != http.StatusOK || decodeErr != nil {
+		return "", failure, false
 	}
 	var status string
 	if json.Unmarshal(fields["status"], &status) != nil || (operation == "resolve" && status != "resolved") || (operation == "end" && status != "ended") {
-		return ""
+		return "", failure, false
 	}
 	fields["status"] = json.RawMessage(`"created"`)
-	return codexAcknowledgedID(fields, host, true)
+	id := codexAcknowledgedID(fields, host, true)
+	if id == "" {
+		return "", failure, false
+	}
+	return id, "", false
 }
 
-func cmdCodexLifecycle(action string) {
+type codexLifecycleResult struct {
+	SessionID             string `json:"session_id,omitempty"`
+	Project               string `json:"project,omitempty"`
+	ProjectLookupComplete bool   `json:"project_lookup_complete,omitempty"`
+	ErrorCode             string `json:"error_code,omitempty"`
+	reason                string
+}
+
+func cmdCodexLifecycle(action string, localCompaction bool) {
 	data, err := io.ReadAll(os.Stdin)
 	if err != nil {
 		return
 	}
-	result := runCodexLifecycle(action, data, codexHookURL())
-	if result != "" {
-		// Internal shell callers opt into JSON to retain opaque identity bytes.
-		// The default text output remains compatible with existing CLI callers.
-		if os.Getenv("ENGRAM_HOOK_OUTPUT") == "json" {
-			_ = json.NewEncoder(os.Stdout).Encode(map[string]string{"session_id": result})
-		} else {
-			_, _ = fmt.Fprintln(os.Stdout, result)
+	result := runCodexLifecycle(action, data, codexHookURL(), localCompaction)
+	if os.Getenv("ENGRAM_HOOK_OUTPUT") == "json" {
+		if result.SessionID != "" || result.Project != "" || result.ProjectLookupComplete || result.ErrorCode != "" {
+			_ = json.NewEncoder(os.Stdout).Encode(result)
 		}
+	} else if result.SessionID != "" {
+		_, _ = fmt.Fprintln(os.Stdout, result.SessionID)
 	}
 }
 
 // Runtime identity belongs to the core, not a second platform-specific cache.
-func runCodexLifecycle(action string, data []byte, base string) string {
-	ctx, cancel := context.WithTimeout(context.Background(), codexUserPromptDeadline)
+func runCodexLifecycle(action string, data []byte, base string, localCompaction bool) codexLifecycleResult {
+	// A process-scoped flag from the adapter allows older cores to continue
+	// handling codex-resolve with their existing budget.
+	compaction := action == "codex-resolve" && (localCompaction || os.Getenv("ENGRAM_HOOK_CODEX_COMPACTION") == "1")
+	budget := codexUserPromptDeadline
+	if compaction {
+		budget = codexCompactionResolveDeadline
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), budget)
 	defer cancel()
-	return runCodexLifecycleContext(ctx, action, data, base)
+
+	result := runCodexLifecycleResult(ctx, action, data, base, localCompaction)
+	if !localCompaction {
+		result.Project = ""
+		result.ProjectLookupComplete = false
+	}
+	if compaction && result.SessionID == "" {
+		switch {
+		case ctx.Err() == context.DeadlineExceeded:
+			result.ErrorCode = "runtime_resolve_deadline"
+		case result.reason == codexSessionNotRegisteredReason:
+			result.ErrorCode = "runtime_session_not_registered"
+		}
+	}
+	return result
 }
 
-// The guard owns its context so a failed resolution can retain timeout evidence.
-func runCodexLifecycleContext(ctx context.Context, action string, data []byte, base string) string {
+func runCodexLifecycleResult(ctx context.Context, action string, data []byte, base string, localCompaction bool) codexLifecycleResult {
+	const failure = "Codex host session resolution could not be confirmed"
 	var in codexPromptInput
 	if json.Unmarshal(data, &in) != nil || strings.TrimSpace(in.SessionID) == "" || strings.TrimSpace(in.CWD) == "" || base == "" {
-		return ""
+		return codexLifecycleResult{reason: failure}
 	}
 	_, client := hookEndpointClient(base)
-	var authority json.RawMessage
-	if !codexJSON(ctx, client, http.MethodGet, base+"/project/current?cwd="+url.QueryEscape(in.CWD), nil, &authority) {
-		return ""
+	projectClient := client
+	if localCompaction {
+		// The old adapter required a project response from the configured origin.
+		// A redirect must not select the authority on this standalone path.
+		direct := *client
+		direct.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+		projectClient = &direct
 	}
-	project, ok := codexProjectAuthority(authority)
+	selection, ok := codexHookProject(ctx, projectClient, base, in.SessionID, in.CWD)
 	if !ok {
-		return ""
+		// The adapter can skip a repeated presentation lookup after this attempt.
+		return codexLifecycleResult{reason: failure, ProjectLookupComplete: localCompaction}
 	}
 	switch action {
 	case "codex-register":
-		return codexRegisterAt(ctx, client, base, in.SessionID, in.CWD, project)
+		return codexLifecycleResult{SessionID: codexRegisterAt(ctx, client, base, in.SessionID, in.CWD, selection)}
 	case "codex-resolve":
-		return codexRuntimeAt(ctx, client, base, in.SessionID, in.CWD, project, "resolve")
+		id, reason := codexRuntimeResult(ctx, client, base, in.SessionID, in.CWD, selection.name, "resolve")
+		return codexLifecycleResult{SessionID: id, Project: selection.name, reason: reason}
 	case "codex-session-end":
-		_ = codexRuntimeAt(ctx, client, base, in.SessionID, in.CWD, project, "end")
+		_ = codexRuntimeAt(ctx, client, base, in.SessionID, in.CWD, selection.name, "end")
 	}
-	return ""
+	return codexLifecycleResult{reason: failure}
+}
+
+// codexHookProject selects identity without changing runtime scope semantics.
+// A known project-owned session keeps its owner even after cwd changes. Shared
+// sessions retain caller-project permissions, requiring usable client evidence;
+// a failed inspection never falls back to the persisted owner. Runtime conflict
+// handling still performs its own authoritative lookup before its one retry.
+func codexHookProject(ctx context.Context, client *http.Client, base, host, cwd string) (hookProjectSelection, bool) {
+	if hookUsesClientProject() {
+		owner, known, err := hookSessionOwnerProject(ctx, client, base, host)
+		if err != nil {
+			return hookProjectSelection{}, false
+		}
+		if known && owner.OwnershipMode == "project_owned" {
+			return hookProjectSelection{name: owner.Project}, true
+		}
+		project, err := hookResolveCwdProject(ctx, client, base, cwd)
+		return project, err == nil
+	}
+	var authority json.RawMessage
+	if !codexJSON(ctx, client, http.MethodGet, base+"/project/current?cwd="+url.QueryEscape(cwd), nil, &authority) {
+		return hookProjectSelection{}, false
+	}
+	return codexProjectAuthority(authority)
 }
 
 // hookEndpointClient shares endpoint selection across native hooks. Explicit TCP
@@ -290,28 +426,20 @@ func codexFirstPrompt(path string) bool {
 	}
 	return !os.IsExist(err)
 }
-func codexProjectAuthority(raw json.RawMessage) (string, bool) {
+func codexProjectAuthority(raw json.RawMessage) (hookProjectSelection, bool) {
 	var fields map[string]json.RawMessage
 	if json.Unmarshal(raw, &fields) != nil || fields == nil {
-		return "", false
+		return hookProjectSelection{}, false
 	}
 	if _, hasErrorHint := fields["error_hint"]; hasErrorHint {
-		return "", false
+		return hookProjectSelection{}, false
 	}
 	var project, source string
 	if json.Unmarshal(fields["project"], &project) != nil || strings.TrimSpace(project) == "" ||
-		json.Unmarshal(fields["project_source"], &source) != nil || !codexProjectSource(source) {
-		return "", false
+		json.Unmarshal(fields["project_source"], &source) != nil || !projectpkg.IsCanonicalProjectSource(source) {
+		return hookProjectSelection{}, false
 	}
-	return project, true
-}
-func codexProjectSource(source string) bool {
-	for _, allowed := range []string{"config", "git_remote", "git_root", "git_child", "dir_basename", "process_override"} {
-		if source == allowed {
-			return true
-		}
-	}
-	return false
+	return hookProjectSelection{name: project, source: source}, true
 }
 func codexSessionAge(ctx context.Context, c *http.Client, baseURL, sessionID string, now time.Time) (time.Duration, bool) {
 	if sessionID == "" {
@@ -362,7 +490,14 @@ func codexJSON(ctx context.Context, c *http.Client, method, endpoint string, bod
 		return false
 	}
 	defer func() { _ = response.Body.Close() }()
-	return response.StatusCode >= 200 && response.StatusCode < 300 && (target == nil || json.NewDecoder(response.Body).Decode(target) == nil)
+	if response.StatusCode < 200 || response.StatusCode >= 300 {
+		return false
+	}
+	if target == nil {
+		return true
+	}
+	decoder := json.NewDecoder(response.Body)
+	return decoder.Decode(target) == nil && decoder.Decode(new(any)) == io.EOF
 }
 func codexNudgeAllowed(path string, now time.Time) bool {
 	cooldown := 15 * time.Minute
@@ -376,7 +511,17 @@ func codexNudgeAllowed(path string, now time.Time) bool {
 	}
 	return os.WriteFile(path, []byte(strconv.FormatInt(now.Unix(), 10)), 0o600) == nil
 }
+
+// A Codex UserPromptSubmit reply reaches the model only through
+// hookSpecificOutput.additionalContext - the field the Claude Code plugin has
+// used since #653. A top-level systemMessage renders to the terminal as a
+// user-facing warning and never reaches the model (issue #2526).
 func codexMessage(message string) []byte {
-	output, _ := json.Marshal(map[string]string{"systemMessage": message})
+	output, _ := json.Marshal(map[string]map[string]string{
+		"hookSpecificOutput": {
+			"hookEventName":     "UserPromptSubmit",
+			"additionalContext": message,
+		},
+	})
 	return output
 }

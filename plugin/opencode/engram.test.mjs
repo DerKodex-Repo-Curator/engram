@@ -2,6 +2,7 @@ import assert from "node:assert/strict"
 import { readFileSync, mkdtempSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
+import { pathToFileURL } from "node:url"
 import { createInterface } from "node:readline"
 import { createRequire, syncBuiltinESMExports } from "node:module"
 import { test } from "node:test"
@@ -11,6 +12,27 @@ const childProcess = require("node:child_process")
 const fs = require("node:fs")
 
 const source = readFileSync(new URL("./engram.ts", import.meta.url), "utf8")
+
+// Prose contract only: these checks do not establish actual model compliance.
+test("selective cadence preserves OpenCode session-only recovery and adapter ownership", () => {
+  const block = source.match(/const MEMORY_INSTRUCTIONS = `([\s\S]*?)\n`/)
+  assert.ok(block, "delivered OpenCode instructions must exist")
+  const instructions = block[1].replaceAll("\\`", "`").replace(/\s+/g, " ")
+  assert.match(instructions, /verified.{0,100}durable.{0,100}costly to reconstruct/i)
+  assert.match(instructions, /not every (task|response|event)|no per-(task|event)/i)
+  assert.doesNotMatch(instructions, /after EVERY task|Call `mem_save` IMMEDIATELY|When completing a task or subtask, include/i)
+  assert.match(instructions, /session-only compaction context.{0,120}Do not automatically call `mem_context`/)
+  assert.match(instructions, /mem_context.{0,120}project-scoped.{0,120}only when explicitly requested/)
+  assert.match(instructions, /IMMEDIATELY call `mem_session_summary` with the compacted summary content/)
+  assert.match(instructions, /server-confirmed identity.{0,100}authoritative root session/)
+  assert.match(instructions, /Do not invent or override this value/)
+  assert.match(instructions, /adapter owns session registration and lifecycle closure/i)
+  assert.match(instructions, /read-only tools are unchanged/i)
+  assert.match(instructions, /eligible.{0,120}(delegated|subagent).{0,120}server-side extraction/i)
+  assert.match(instructions, /Ordinary responses.{0,100}not automatically captured/i)
+  assert.match(instructions, /section alone does not guarantee storage/i)
+  assert.match(instructions, /explicit extraction path is a safety net, not a replacement/i)
+})
 
 let runtimeImport = 0
 const PROJECT_ID = "project-1"
@@ -119,13 +141,20 @@ function assertNoRegistration(runtime, message) {
 
 async function createRuntime(t, {
   directory = "/work/engram",
+  adapterPath = "./engram.ts",
   projectCurrentResponse = { project: "engram", project_source: "git_remote" },
 	projectCurrentOK = true,
 	manifestExists = false,
   identityLookupFails = false,
+  identityResult,
+  healthInstanceID = "00000000000000000000000000000000",
+  bakedBin,
   emitSpawnError = false,
   emitSpawnExit = false,
   spawnExit = [1, null],
+  daemonStderr = "",
+  daemonStdout = "",
+  onPendingDaemonStart,
   installBun = true,
   configuredEngramURL,
   realServerFetch = false,
@@ -155,6 +184,7 @@ async function createRuntime(t, {
   const requests = []
   const healthURLs = []
 	const spawns = []
+  const syncSpawns = []
 	const startupEvents = []
 	if (configuredEngramURL === undefined) delete process.env.ENGRAM_URL
 	else process.env.ENGRAM_URL = configuredEngramURL
@@ -178,13 +208,20 @@ async function createRuntime(t, {
   } else {
     delete globalThis.Bun
   }
-  childProcess.spawnSync = (_command, args) => ({
-    status: args[0] === "instance-id" && !identityLookupFails ? 0 : 1,
-    stdout: args[0] === "instance-id" && !identityLookupFails ? "00000000000000000000000000000000\n" : "",
-  })
+  childProcess.spawnSync = (command, args, options) => {
+    syncSpawns.push({ args: [command, ...args], options })
+    if (args[0] === "instance-id" && identityResult) return identityResult
+    return {
+      status: args[0] === "instance-id" && !identityLookupFails ? 0 : 1,
+      stdout: args[0] === "instance-id" && !identityLookupFails ? "00000000000000000000000000000000\n" : "",
+    }
+  }
   childProcess.spawn = (command, args, options) => {
     let errorListener
     let exitListener
+    let closeListener
+    let stderrListener
+    let stdoutListener
     const child = {
       events: [],
       on(event, listener) {
@@ -194,6 +231,21 @@ async function createRuntime(t, {
           errorListener = listener
         }
         return this
+      },
+      once(event, listener) {
+        if (event === "close") closeListener = listener
+        else this.on(event, listener)
+        return this
+      },
+      stderr: {
+        on(event, listener) {
+          if (event === "data") stderrListener = listener
+        },
+      },
+      stdout: {
+        on(event, listener) {
+          if (event === "data") stdoutListener = listener
+        },
       },
       unref() {
         this.events.push("unref")
@@ -205,6 +257,18 @@ async function createRuntime(t, {
       },
     }
     spawns.push({ args: [command, ...args], options, child })
+    if (args[0] === "run") queueMicrotask(() => {
+      if (onPendingDaemonStart) {
+        onPendingDaemonStart()
+        return
+      }
+      if (emitSpawnError) errorListener?.(new Error("simulated spawn failure"))
+      else {
+        if (daemonStderr) stderrListener?.(Buffer.from(daemonStderr))
+        if (daemonStdout) stdoutListener?.(Buffer.from(daemonStdout))
+        closeListener?.(...(emitSpawnExit ? spawnExit : [0, null]))
+      }
+    })
     if (args[0] === "sync" && args[1] === "--import") startupEvents.push("import:spawn")
     return child
   }
@@ -214,7 +278,7 @@ async function createRuntime(t, {
     const path = new URL(url).pathname
 		if (path === "/health") {
       healthURLs.push(String(url))
-      return httpResponse({ status: "ok", instance_id: "00000000000000000000000000000000" }, typeof healthOK === "function" ? healthOK() : healthOK)
+      return httpResponse({ status: "ok", instance_id: healthInstanceID }, typeof healthOK === "function" ? healthOK() : healthOK)
     }
     const body = init?.body ? JSON.parse(init.body) : undefined
     requests.push({ path, url: String(url), method: init?.method, body })
@@ -257,7 +321,14 @@ async function createRuntime(t, {
     syncBuiltinESMExports()
 	})
   runtimeImport += 1
-  const moduleURL = new URL(`./engram.ts?sdk-runtime=${runtimeImport}`, import.meta.url)
+  if (bakedBin) {
+    const dir = mkdtempSync(join(tmpdir(), "engram-opencode-baked-"))
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+    const file = join(dir, "engram.ts")
+    fs.writeFileSync(file, source.replace('?? "engram"', `?? ${JSON.stringify(bakedBin)}`))
+    adapterPath = pathToFileURL(file).href
+  }
+  const moduleURL = new URL(`${adapterPath}?sdk-runtime=${runtimeImport}`, import.meta.url)
   const module = await import(moduleURL.href)
   let factory = module.Engram
   if (selectLegacyDefault) {
@@ -292,6 +363,7 @@ async function createRuntime(t, {
     sessionGetIDs,
     requests,
     healthURLs,
+    syncSpawns,
 		spawns,
 		startupEvents,
   }
@@ -326,11 +398,12 @@ for (const failure of ["HTTP", "transport"]) {
 }
 
 for (const kind of ["error", "exit", "signal"]) {
-  test(`degraded startup warning retains asynchronous serve ${kind}`, async (t) => {
+  test(`degraded startup warning retains asynchronous daemon ${kind}`, async (t) => {
     const runtime = await createRuntime(t, { healthOK: false, emitSpawnError: kind === "error", emitSpawnExit: kind !== "error", spawnExit: kind === "signal" ? [null, "SIGTERM"] : [1, null] })
     const output = { output: "original" }
     await runtime.after({ tool: "read", sessionID: "runtime" }, output)
     assert.match(output.output, /Engram degraded.*startup/)
+    assert.deepEqual(runtime.spawns.map(({ args }) => args.slice(1)), [["run", "-d"]])
     assert.equal(output.output.match(/Engram degraded/g).length, 1)
     assert.ok(output.output.length < 400)
     const next = { output: "next" }
@@ -564,6 +637,41 @@ test("V1 default selection initializes only the Engram factory once", async (t) 
   assert.equal(runtime.startupEvents.filter((event) => event === "project-current:response").length, 1)
 })
 
+for (const adapterPath of ["./engram.ts", "../../internal/setup/plugins/opencode/engram.ts"]) {
+  test(`Windows internal launches preserve options and hide consoles: ${adapterPath}`, async (t) => {
+    let healthChecks = 0
+    const runtime = await createRuntime(t, {
+      adapterPath,
+      installBun: false,
+      engramBin: "custom-engram",
+      directory: "C:\\work\\engram",
+      manifestExists: true,
+      healthOK: () => ++healthChecks > 1,
+    })
+    assert.deepEqual(runtime.syncSpawns, [{
+      args: ["custom-engram", "instance-id"],
+      options: { encoding: "utf8", windowsHide: true },
+    }])
+    assert.equal(runtime.spawns[0].options.env.ENGRAM_NO_UPDATE_CHECK, "1")
+    assert.deepEqual(runtime.spawns.map(({ args, options: { env, ...options } }) => ({ args, options })), [
+      { args: ["custom-engram", "run", "-d"], options: { stdio: ["ignore", "pipe", "pipe"], windowsHide: true } },
+      { args: ["custom-engram", "sync", "--import"], options: { cwd: "C:\\work\\engram", detached: true, stdio: "ignore", windowsHide: true } },
+    ])
+    assert.ok(runtime.spawns[1].child.events.includes("unref"))
+    assert.deepEqual(runtime.startupEvents, ["project-current:response", "import:spawn"])
+    assert.equal(runtime.healthURLs.length, 2)
+    await runtime.event("session.created", session("runtime"))
+    assert.deepEqual(runtime.registeredIDs, ["runtime"])
+  })
+
+  test(`Windows internal launches remain gated: ${adapterPath}`, async (t) => {
+    const runtime = await createRuntime(t, { adapterPath, configuredEngramURL: "http://127.0.0.1:17437" })
+    assert.deepEqual(runtime.syncSpawns, [])
+    assert.deepEqual(runtime.spawns, [])
+    assert.deepEqual(runtime.healthURLs, ["http://127.0.0.1:17437/health"])
+  })
+}
+
 test("adapter initializes and returns hooks without Bun or ENGRAM_URL", async (t) => {
   const runtime = await createRuntime(t, { installBun: false })
 
@@ -580,7 +688,7 @@ test("adapter treats blank optional Engram environment values as unset at its im
   ]) {
     await t.test(scenario.name, async (t) => {
       const runtime = await createRuntime(t, { ...scenario, healthOK: false })
-      const server = runtime.spawns.find(({ args }) => args[1] === "serve")
+      const server = runtime.spawns.find(({ args }) => args[1] === "run")
 
       assert.equal(server?.args[0], scenario.engramBin?.trim() ? scenario.engramBin : "engram")
       assert.equal(new URL(runtime.healthURLs[0]).port, scenario.engramPort?.trim() ? scenario.engramPort : "7437")
@@ -597,7 +705,7 @@ test("an explicit OpenCode ENGRAM_URL keeps precedence and its exact value", asy
     healthOK: false,
   })
 
-  assert.equal(runtime.spawns.some(({ args }) => args[1] === "serve"), false)
+  assert.deepEqual(runtime.spawns, [])
   assert.equal(runtime.healthURLs[0], `${configuredEngramURL}/health`)
 })
 
@@ -606,6 +714,60 @@ test("adapter returns hooks when local identity lookup fails", async (t) => {
 
   assert.equal(typeof runtime.plugin.event, "function")
   assert.equal(typeof runtime.plugin["chat.message"], "function")
+})
+
+for (const scenario of [
+  { name: "stale baked path", bakedBin: "C:\\private\\old\\engram.exe", identityResult: { status: null, error: { code: "ENOENT" }, stdout: "" }, reason: /binary-not-found.*setup-default/, recovery: /engram setup opencode.*restart OpenCode/ },
+  { name: "invalid override", engramBin: "C:\\private\\override.exe", identityResult: { status: null, error: { code: "ENOENT" }, stdout: "" }, reason: /binary-not-found.*ENGRAM_BIN override/, recovery: /Correct or unset ENGRAM_BIN/ },
+  { name: "launch failure", identityResult: { status: null, error: { code: "EACCES" }, stdout: "private stdout" }, reason: /identity-command-failed/, recovery: /instance-id/ },
+  { name: "nonzero exit", identityResult: { status: 1, stdout: "private stdout" }, reason: /identity-command-failed/, recovery: /instance-id/ },
+  { name: "invalid output", identityResult: { status: 0, stdout: "private banner" }, reason: /identity-output-invalid/, recovery: /instance-id/ },
+  { name: "identity mismatch", healthInstanceID: "11111111111111111111111111111111", reason: /identity-mismatch/, recovery: /configured server/ },
+]) {
+  test(`readiness diagnostic: ${scenario.name} blocks attribution without leaking details`, async (t) => {
+    const runtime = await createRuntime(t, scenario)
+    const output = toolOutput()
+    await assert.rejects(runtime.before({ sessionID: "runtime", tool: "mem_save" }, output), (error) => {
+      assert.match(error.message, /could not confirm Engram session registration/)
+      assert.match(error.message, scenario.reason)
+      assert.match(error.message, scenario.recovery)
+      assert.doesNotMatch(error.message, /private|11111111111111111111111111111111/)
+      return true
+    })
+    assert.equal(output.args.session_id, MODEL_SESSION_ID)
+    assert.deepEqual(runtime.requests, [])
+    if (scenario.identityResult) {
+      assert.deepEqual(runtime.healthURLs, [])
+      assert.deepEqual(runtime.spawns, [])
+      assert.ok(runtime.syncSpawns.every(({ args }) => args[0] === (scenario.engramBin ?? scenario.bakedBin ?? "engram")))
+    }
+    const warning = { output: "original" }
+    await runtime.after({ tool: "read", sessionID: "runtime" }, warning)
+    assert.match(warning.output, scenario.reason)
+    assert.match(warning.output, scenario.recovery)
+    assert.doesNotMatch(warning.output, /private|11111111111111111111111111111111/)
+    const next = { output: "next" }
+    await runtime.after({ tool: "read", sessionID: "runtime" }, next)
+    assert.equal(next.output, "next", "warning is delivered once")
+  })
+}
+
+test("readiness diagnostic: binary source stays frozen after environment changes", async (t) => {
+  const runtime = await createRuntime(t, { engramBin: "selected-engram", identityResult: { status: null, error: { code: "ENOENT" }, stdout: "" } })
+  delete process.env.ENGRAM_BIN
+  await assert.rejects(runtime.before({ sessionID: "runtime", tool: "mem_save" }, toolOutput()), /binary-not-found.*ENGRAM_BIN override/)
+  assert.ok(runtime.syncSpawns.every(({ args }) => args[0] === "selected-engram"))
+  assert.deepEqual(runtime.requests, [])
+})
+
+test("readiness diagnostic: valid override wins over stale baked path", async (t) => {
+  const runtime = await createRuntime(t, { bakedBin: "C:\\private\\old.exe", engramBin: "current-engram" })
+  const output = toolOutput()
+  await runtime.before({ sessionID: "runtime", tool: "mem_save" }, output)
+  assert.equal(output.args.session_id, "runtime")
+  assert.deepEqual(runtime.registeredIDs, ["runtime"])
+  assert.ok(runtime.syncSpawns.every(({ args }) => args[0] === "current-engram"))
+  assert.deepEqual(runtime.spawns, [])
 })
 
 test("manifest import ignores an asynchronous child launch error", async (t) => {
@@ -618,10 +780,72 @@ test("manifest import ignores an asynchronous child launch error", async (t) => 
 
 test("server startup ignores an asynchronous child launch error", async (t) => {
   const runtime = await createRuntime(t, { healthOK: false, emitSpawnError: true })
-  const server = runtime.spawns.find(({ args }) => args[1] === "serve")
 
   assert.equal(typeof runtime.plugin.event, "function")
-  assert.deepEqual(server?.child.events, ["error", "unref", "error:emitted"])
+  assert.deepEqual(runtime.spawns.map(({ args }) => args.slice(1)), [["run", "-d"]])
+})
+
+test("an older core's unknown run command after startup logs permits legacy detached serve", async (t) => {
+  let checks = 0
+  const runtime = await createRuntime(t, {
+    healthOK: () => ++checks > 2,
+    emitSpawnExit: true,
+    daemonStderr: "[engram] migration complete — memories recovered\r\n".repeat(8) + "unknown command: run\r\n\r\n",
+    daemonStdout: "engram v3.6.2 — Persistent memory for AI coding agents\r\n\r\nUsage:\r\n  engram <command> [arguments]\r\n",
+  })
+  assert.deepEqual(runtime.spawns.map(({ args }) => args.slice(1)), [["run", "-d"], ["serve"]])
+  assert.equal(runtime.spawns[0].options.env.ENGRAM_NO_UPDATE_CHECK, "1")
+  assert.deepEqual(runtime.spawns[1].options, { detached: true, stdio: "ignore", windowsHide: true })
+})
+
+test("a legacy phrase inside an ordinary daemon failure never permits detached serve", async (t) => {
+  const runtime = await createRuntime(t, {
+    healthOK: false,
+    emitSpawnExit: true,
+    daemonStderr: "engram: daemon did not start; recent log lines\nunknown command: run\n",
+  })
+  assert.deepEqual(runtime.spawns.map(({ args }) => args.slice(1)), [["run", "-d"]])
+  const output = { output: "original" }
+  await runtime.after({ tool: "read", sessionID: "runtime" }, output)
+  assert.match(output.output, /Engram degraded.*startup/)
+  assert.doesNotMatch(output.output, /unknown command/)
+})
+
+test("a concurrent daemon is reused when run exits after losing the start race", async (t) => {
+  let checks = 0
+  const runtime = await createRuntime(t, {
+    healthOK: () => ++checks > 1,
+    emitSpawnExit: true,
+    daemonStderr: "already running (pid 1234)",
+  })
+  await runtime.event("session.created", session("runtime"))
+  assert.deepEqual(runtime.spawns.map(({ args }) => args.slice(1)), [["run", "-d"]])
+  assert.deepEqual(runtime.registeredIDs, ["runtime"])
+  const output = { output: "original" }
+  await runtime.after({ tool: "read", sessionID: "runtime" }, output)
+  assert.equal(output.output, "original")
+})
+
+test("a pending managed launcher stops blocking startup without starting another server", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] })
+  let daemonStarted
+  const launched = new Promise((resolve) => { daemonStarted = resolve })
+  let healthy = false
+  const starting = createRuntime(t, { healthOK: () => healthy, onPendingDaemonStart: daemonStarted })
+  await launched
+  t.mock.timers.tick(39_999)
+  assert.equal(await Promise.race([starting, new Promise((resolve) => setImmediate(resolve, null))]), null)
+  t.mock.timers.tick(1)
+
+  const runtime = await Promise.race([starting, new Promise((resolve) => setImmediate(resolve, null))])
+  assert.ok(runtime, "the plugin must finish initializing without a launcher exit")
+  assert.deepEqual(runtime.spawns.map(({ args }) => args.slice(1)), [["run", "-d"]])
+  assert.ok(runtime.spawns[0].child.events.includes("unref"))
+
+  healthy = true
+  await runtime.event("session.created", session("runtime"))
+  assert.deepEqual(runtime.registeredIDs, ["runtime"])
+  assert.equal(runtime.spawns.length, 1)
 })
 
 test("save nudge fails closed for malformed and non-array observation responses", async (t) => {
@@ -1311,6 +1535,53 @@ test("chat.message resolves an unobserved child and skips its prompt", async (t)
   assert.equal(runtime.requests.some(({ path }) => path === "/prompts"), false)
 })
 
+for (const tool of ["task", "Task"]) {
+  test(`delegation passive capture accepts ${tool} and preserves the payload`, async (t) => {
+    const runtime = await createRuntime(t, { selectLegacyDefault: true })
+    const content = "## Key Learnings:\n- Delegation output should be captured for the acknowledged root session."
+    await runtime.after({ tool, sessionID: "runtime" }, content)
+
+    assert.deepEqual(runtime.requests.filter(({ path }) => path === "/observations/passive"), [{
+      path: "/observations/passive",
+      url: "http://127.0.0.1:7437/observations/passive",
+      method: "POST",
+      body: { session_id: "runtime", content, project: "engram", source: "task-complete" },
+    }])
+    await runtime.after({ tool: "read", sessionID: "runtime" }, content)
+    assert.equal(runtime.requests.filter(({ path }) => path === "/observations/passive").length, 1,
+      "non-delegation tool output must remain excluded")
+  })
+}
+
+test("V1 delegation passive capture extracts text from the tool result object", async (t) => {
+  const runtime = await createRuntime(t, { selectLegacyDefault: true })
+  const content = "## Key Learnings:\n- The task result text must reach passive capture without wrapper metadata."
+  const output = { title: "Delegated task", output: content, metadata: { task_id: "child" } }
+  await runtime.after({ tool: "task", sessionID: "runtime" }, output)
+
+  assert.deepEqual(runtime.requests.filter(({ path }) => path === "/observations/passive"), [{
+    path: "/observations/passive",
+    url: "http://127.0.0.1:7437/observations/passive",
+    method: "POST",
+    body: { session_id: "runtime", content, project: "engram", source: "task-complete" },
+  }])
+  assert.deepEqual(output, { title: "Delegated task", output: content, metadata: { task_id: "child" } },
+    "capture must not mutate the tool result")
+})
+
+test("delegation passive capture preserves JSON fallback for other result shapes", async (t) => {
+  const runtime = await createRuntime(t, { selectLegacyDefault: true })
+  const output = { content: "A reusable delegation learning that exceeds the passive capture length threshold." }
+  await runtime.after({ tool: "task", sessionID: "runtime" }, output)
+
+  assert.deepEqual(runtime.requests.filter(({ path }) => path === "/observations/passive"), [{
+    path: "/observations/passive",
+    url: "http://127.0.0.1:7437/observations/passive",
+    method: "POST",
+    body: { session_id: "runtime", content: JSON.stringify(output), project: "engram", source: "task-complete" },
+  }])
+})
+
 test("Task passive capture resolves an unobserved child and attributes the root", async (t) => {
   const runtime = await createRuntime(t, { sessionGet: sdkLookup(CHILD_SESSIONS) })
   await runtime.after({ tool: "Task", sessionID: "leaf" }, "A".repeat(60))
@@ -1338,12 +1609,54 @@ test("compaction resolves an unobserved child and registers only its root", asyn
   assert.match(output.context.at(-1), /FIRST ACTION REQUIRED/)
 })
 
-test("post-compaction protocol relies on injected session-only context", () => {
-	const afterCompaction = source.match(/### AFTER COMPACTION[\s\S]*?Do not skip step 1\.[\s\S]*?memory\./)?.[0]
-  assert.ok(afterCompaction, "AFTER COMPACTION protocol must exist")
+test("post-compaction protocol relies on injected session-only context", async (t) => {
+  const runtime = await createRuntime(t)
+  const output = { system: [] }
+  await runtime.transform({ sessionID: "runtime" }, output)
+  const instructions = output.system[0]
+  assert.equal((instructions.match(/## AFTER COMPACTION/g) ?? []).length, 1)
+  assert.equal((instructions.match(/If you see a message about compaction/g) ?? []).length, 1,
+    "the public prompt must contain only one recovery rule")
+  const afterCompaction = instructions.split("## AFTER COMPACTION")[1].split("## OpenCode plugin binding")[0]
   assert.match(afterCompaction, /session-only compaction context has already been injected/)
   assert.match(afterCompaction, /use it only when explicitly requested/)
   assert.doesNotMatch(afterCompaction, /\d\.\s+(?:Then )?call `mem_context`/)
+  assert.match(afterCompaction, /IMMEDIATELY call `mem_session_summary`/)
+  assert.equal(runtime.requests.some(({ path }) => path === "/context"), false)
+})
+
+for (const system of [[], ["base prompt"], ["base prompt", "host override"]]) {
+  test(`memory protocol transform preserves system ordering (${system.length} entries)`, async (t) => {
+    const runtime = await createRuntime(t)
+    const output = { system: [...system] }
+    await runtime.transform({ sessionID: "runtime" }, output)
+    assert.equal(output.system.length, Math.max(1, system.length))
+    assert.deepEqual(output.system.slice(0, -1), system.slice(0, -1))
+    if (system.length) assert.ok(output.system.at(-1).startsWith(system.at(-1) + "\n\n"))
+    const instructions = output.system.at(-1)
+    assert.equal((instructions.match(/# Engram Persistent Memory — Protocol/g) ?? []).length, 1)
+    assert.equal((instructions.match(/## OpenCode plugin binding/g) ?? []).length, 1)
+    assert.match(instructions, /The agent MUST follow this protocol without waiting for activation/)
+    assert.match(instructions, /engram_mem_save/)
+    assert.doesNotMatch(instructions, /ToolSearch|Deferred tools|mcp__engram__|permissions allowlist/)
+    assert.match(instructions, /verified knowledge that is durable and costly to reconstruct/)
+    assert.match(instructions, /decisions with rationale/)
+    assert.match(instructions, /Group related conclusions deliberately, not every task, response, or event/)
+    assert.match(instructions, /Summary persistence does not end the session/)
+    assert.match(instructions, /If memory work fails or needs follow-up, still send the answer/)
+  })
+}
+
+test("memory protocol passive prose describes eligible output rather than universal extraction", async (t) => {
+  const runtime = await createRuntime(t)
+  const output = { system: [] }
+  await runtime.transform({ sessionID: "runtime" }, output)
+  const passive = output.system[0].split("## PASSIVE CAPTURE")[1].split("## AFTER COMPACTION")[0]
+  assert.match(passive, /adapter-specific/)
+  assert.match(passive, /delegated task\/subagent tool outputs/)
+  assert.match(passive, /ordinary responses/i)
+  assert.match(passive, /mem_save.*primary/)
+  assert.doesNotMatch(passive, /Engram will automatically extract and save these/)
 })
 
 test("compaction skips invalid or missing sessions and still injects recovery context", async (t) => {
@@ -1712,4 +2025,44 @@ test("OpenCode host bindings survive real server persistence and replace ended r
     }
   }
   if (shutdownError) throw shutdownError
+})
+
+for (const projectID of [PROJECT_ID, 'global', 'foreign']) {
+  test(`V1 runtime ownership remains project equality for ${projectID}`, async (t) => {
+    const runtime = await createRuntime(t, { sessionGet: async () => sdkResult({ id: 'root', projectID, location: { directory: '/work/engram' } }) })
+    const output = { args: { session_id: 'unchanged' } }
+    const pending = runtime.before({ tool: 'mem_save', sessionID: 'root' }, output)
+    if (projectID === PROJECT_ID) {
+      await pending
+      assert.equal(output.args.session_id, 'root')
+    } else {
+      await assert.rejects(pending, RESOLUTION_ERROR)
+      assert.deepEqual(output.args, { session_id: 'unchanged' })
+      assert.deepEqual(runtime.registeredIDs, [])
+    }
+  })
+}
+
+test("core uses only advertised memory tools for recall and compaction", async t => {
+  const previous = process.env.ENGRAM_PROFILE
+  process.env.ENGRAM_PROFILE = "core"
+  t.after(() => {
+    if (previous === undefined) delete process.env.ENGRAM_PROFILE
+    else process.env.ENGRAM_PROFILE = previous
+  })
+  let confirmed = true
+  const runtime = await createRuntime(t, { registrationResponse: () => confirmed
+    ? httpResponse({id:"runtime",status:"created"}) : httpResponse({}, false) })
+  const prompt = { system: [] }
+  await runtime.transform({ sessionID: "runtime" }, prompt)
+  assert.match(prompt.system[0], /Engram core/)
+  const output = { context: [] }
+  await runtime.compact({ sessionID: "runtime" }, output)
+  assert.match(output.context.at(-1), /engram_mem_save with type session_summary/)
+  assert.doesNotMatch([...prompt.system, ...output.context].join(" "), /mem_session_|mem_judge|mem_doctor|mem_save_prompt/)
+  confirmed = false
+  const unavailable = {context: []}
+  await runtime.compact({ sessionID: "runtime" }, unavailable)
+  assert.match(unavailable.context.at(-1), /Wait for the host/)
+  assert.doesNotMatch(unavailable.context.join(" "), /mem_save/)
 })

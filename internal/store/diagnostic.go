@@ -6,11 +6,80 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
 )
+
+// RuntimeSessionDiagnosticState describes a read-only sample of a bound root.
+type RuntimeSessionDiagnosticState string
+
+const (
+	RuntimeSessionDiagnosticMissing   RuntimeSessionDiagnosticState = "missing"
+	RuntimeSessionDiagnosticActive    RuntimeSessionDiagnosticState = "active"
+	RuntimeSessionDiagnosticContinued RuntimeSessionDiagnosticState = "continued"
+	RuntimeSessionDiagnosticEnded     RuntimeSessionDiagnosticState = "ended"
+)
+
+// ReadRuntimeSessionDiagnostic uses the existing store without initializing
+// it. The SQLite connection includes committed WAL state and cannot write data.
+func ReadRuntimeSessionDiagnostic(ctx context.Context, dataDir, root string) (RuntimeSessionDiagnosticState, error) {
+	if err := ValidateDataDirectory(dataDir); err != nil {
+		return "", err
+	}
+	// Use an explicit file URI so SQLite recognizes the access mode on both
+	// POSIX and Windows. A drive letter belongs in the path, not the authority.
+	dbPath := filepath.ToSlash(filepath.Join(dataDir, "engram.db"))
+	if !strings.HasPrefix(dbPath, "/") {
+		dbPath = "/" + dbPath
+	}
+	dsn := (&url.URL{Scheme: "file", Path: dbPath, RawQuery: "mode=ro"}).String()
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = db.Close() }()
+	s := &Store{db: db}
+	session, err := s.GetSessionContext(ctx, root)
+	if errors.Is(err, sql.ErrNoRows) {
+		return RuntimeSessionDiagnosticMissing, nil
+	}
+	if err != nil {
+		return "", err
+	}
+	if session.EndedAt == nil {
+		return RuntimeSessionDiagnosticActive, nil
+	}
+	effective, err := s.ResolveRuntimeSessionWithOwnershipModeContext(ctx, root, session.Project, session.Directory, session.OwnershipMode)
+	if errors.Is(err, sql.ErrNoRows) {
+		// An exact-ID deletion may have removed the root during resolution.
+		current, readErr := s.GetSessionContext(ctx, root)
+		switch {
+		case errors.Is(readErr, sql.ErrNoRows):
+			return RuntimeSessionDiagnosticMissing, nil
+		case readErr != nil:
+			return "", readErr
+		case current.Project != session.Project || current.Directory != session.Directory ||
+			current.OwnershipMode != session.OwnershipMode ||
+			(current.EndedAt != nil && current.StartedAt != session.StartedAt):
+			return "", errors.New("engram: runtime session changed during diagnostic read")
+		case current.EndedAt == nil:
+			return RuntimeSessionDiagnosticActive, nil
+		default:
+			return RuntimeSessionDiagnosticEnded, nil
+		}
+	}
+	if err != nil {
+		return "", err
+	}
+	if effective == root {
+		// The final snapshot can observe a newly active row with the same ID.
+		return RuntimeSessionDiagnosticActive, nil
+	}
+	return RuntimeSessionDiagnosticContinued, nil
+}
 
 // DiagnosticSessionEvidence is the read-only session projection used by
 // operational diagnostics. It intentionally avoids observation/prompt payloads.
@@ -70,13 +139,21 @@ type ObservationSourceTitleRepairAction struct {
 	Title   string `json:"title"`
 }
 
+// ObservationSourceUnrepairable records source fields that remain unresolved
+// by the existing title repair, without exposing the observation's content.
+type ObservationSourceUnrepairable struct {
+	ObservationRequiredFieldsEvidence
+	Reason string `json:"reason"`
+}
+
 // ObservationSourceTitleRepairReport is the local recovery result for source
 // observation title repairs. A backup is created only when an apply changes rows.
 type ObservationSourceTitleRepairReport struct {
-	Project    string                               `json:"project,omitempty"`
-	Applied    bool                                 `json:"applied"`
-	Actions    []ObservationSourceTitleRepairAction `json:"actions"`
-	BackupPath string                               `json:"backup_path,omitempty"`
+	Project      string                               `json:"project,omitempty"`
+	Applied      bool                                 `json:"applied"`
+	Actions      []ObservationSourceTitleRepairAction `json:"actions"`
+	BackupPath   string                               `json:"backup_path,omitempty"`
+	Unrepairable []ObservationSourceUnrepairable      `json:"unrepairable"`
 }
 
 // SyncMutationTitleRepairAction records a title restored from its matching
@@ -660,6 +737,7 @@ func (s *Store) RepairObservationSourceTitles(project string, apply bool) (Obser
 		return ObservationSourceTitleRepairReport{}, fmt.Errorf("list source observation repairs: %w", err)
 	}
 	actions := observationSourceTitleRepairActions(rows)
+	report.Unrepairable = observationSourceUnrepairable(rows, actions)
 	if !apply || len(actions) == 0 {
 		report.Actions = actions
 		return report, nil
@@ -674,8 +752,9 @@ func (s *Store) RepairObservationSourceTitles(project string, apply bool) (Obser
 			return err
 		}
 		actions = observationSourceTitleRepairActions(currentRows)
+		report.Unrepairable = observationSourceUnrepairable(currentRows, actions)
 		for _, action := range actions {
-			result, err := s.execHook(tx, `UPDATE observations SET title = ?, updated_at = datetime('now') WHERE id = ? AND ifnull(sync_id, '') = ? AND deleted_at IS NULL`, action.Title, action.ID, action.SyncID)
+			result, err := s.execHook(tx, `UPDATE observations SET title = ?, updated_at = ? WHERE id = ? AND ifnull(sync_id, '') = ? AND deleted_at IS NULL`, action.Title, Now(), action.ID, action.SyncID)
 			if err != nil {
 				return fmt.Errorf("repair source observation title %d: %w", action.ID, err)
 			}
@@ -712,6 +791,33 @@ func observationSourceTitleRepairActions(rows []diagnosticObservationRow) []Obse
 		actions = append(actions, ObservationSourceTitleRepairAction{ID: row.ID, SyncID: row.SyncID, Project: row.Project, Title: title})
 	}
 	return actions
+}
+
+func observationSourceUnrepairable(rows []diagnosticObservationRow, actions []ObservationSourceTitleRepairAction) []ObservationSourceUnrepairable {
+	repairedTitles := make(map[int64]bool, len(actions))
+	for _, action := range actions {
+		repairedTitles[action.ID] = true
+	}
+	issues := make([]ObservationSourceUnrepairable, 0)
+	for _, row := range rows {
+		missing := make([]string, 0, len(row.MissingFields))
+		for _, field := range row.MissingFields {
+			if field != "title" || !repairedTitles[row.ID] {
+				missing = append(missing, field)
+			}
+		}
+		if len(missing) == 0 {
+			continue
+		}
+		reason := "Repair cannot derive a valid title from existing content; manual investigation is required."
+		if containsString(missing, "type") || containsString(missing, "content") {
+			reason = "Repair cannot reconstruct missing type or content; manual investigation is required."
+		}
+		evidence := row.ObservationRequiredFieldsEvidence
+		evidence.MissingFields = missing
+		issues = append(issues, ObservationSourceUnrepairable{ObservationRequiredFieldsEvidence: evidence, Reason: reason})
+	}
+	return issues
 }
 
 func (s *Store) enqueueSourceObservationRepairMutationTx(tx *sql.Tx, observation *Observation) error {
@@ -921,10 +1027,6 @@ func (s *Store) listPendingProjectMutationsTxLike(q rowQuerier, project string) 
 		FROM sync_mutations
 		WHERE target_key = ? AND acked_at IS NULL`
 	args := []any{DefaultSyncTargetKey}
-	if project != "" {
-		query += ` AND project = ?`
-		args = append(args, project)
-	}
 	query += ` ORDER BY seq ASC`
 	rows, err := q.Query(query, args...)
 	if err != nil {
@@ -936,6 +1038,12 @@ func (s *Store) listPendingProjectMutationsTxLike(q rowQuerier, project string) 
 		var m SyncMutation
 		if err := rows.Scan(&m.Seq, &m.TargetKey, &m.Entity, &m.EntityKey, &m.Op, &m.Payload, &m.Source, &m.Project, &m.OccurredAt, &m.AckedAt, &m.Disposition, &m.DispositionReason, &m.DispositionEvidence, &m.DispositionAt); err != nil {
 			return nil, err
+		}
+		if project != "" {
+			owner, _ := NormalizeProject(m.Project)
+			if owner != project {
+				continue
+			}
 		}
 		mutations = append(mutations, m)
 	}
@@ -1304,10 +1412,18 @@ func (s *Store) ApplySessionProjectReclassification(actions []SessionProjectRecl
 
 func (s *Store) sqliteRepairBackupPath() (string, error) {
 	backupDir := filepath.Join(s.cfg.DataDir, "backups")
-	if err := os.MkdirAll(backupDir, 0755); err != nil {
+	if err := os.MkdirAll(backupDir, 0700); err != nil {
 		return "", fmt.Errorf("create sqlite backup dir: %w", err)
 	}
 	path := filepath.Join(backupDir, "engram-repair-"+time.Now().UTC().Format("20060102T150405.000000000Z")+".db")
+	// Reserve privately before SQLite opens the path, including in existing directories.
+	file, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if err != nil {
+		return "", fmt.Errorf("reserve sqlite backup: %w", err)
+	}
+	if err := file.Close(); err != nil {
+		return "", fmt.Errorf("close sqlite backup reservation: %w", err)
+	}
 	return path, nil
 }
 

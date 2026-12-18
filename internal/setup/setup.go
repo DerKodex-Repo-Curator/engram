@@ -17,6 +17,7 @@ import (
 	"context"
 	"embed"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -32,6 +33,15 @@ import (
 	"github.com/Gentleman-Programming/engram/v3/internal/mcp"
 )
 
+// ClaudeWindowsExtendedGuardArg selects the confirmation budget paired with the
+// managed Claude hook's ten-second host deadline.
+const ClaudeWindowsExtendedGuardArg = "--windows-extended-confirmation"
+
+// ClaudeWindowsExtendedGuardConfirmation leaves three seconds for host overhead.
+const ClaudeWindowsExtendedGuardConfirmation = 7 * time.Second
+
+type claudeSetupRunner func(string, ...string) ([]byte, error)
+
 var (
 	runtimeGOOS  = runtime.GOOS
 	userHomeDir  = os.UserHomeDir
@@ -43,7 +53,8 @@ var (
 	runCommandWithContext = func(ctx context.Context, name string, args ...string) ([]byte, error) {
 		return command.NewContext(ctx, name, args...).CombinedOutput()
 	}
-	openCodeReadFile = func(path string) ([]byte, error) {
+	runClaudeProfileCommand = runClaudeProfileProcess
+	openCodeReadFile        = func(path string) ([]byte, error) {
 		return openCodeFS.ReadFile(path)
 	}
 	statFn                             = os.Stat
@@ -61,7 +72,7 @@ var (
 	injectCodexMCPFn                   = injectCodexMCP
 	injectCodexMemoryConfigFn          = injectCodexMemoryConfig
 	addClaudeCodeAllowlistFn           = AddClaudeCodeAllowlist
-	writeClaudeCodeUserMCPFn           = writeClaudeCodeUserMCP
+	writeClaudeCodeUserMCPFn           = ensureClaudeCodeUserMCP
 	createClaudeCodeUserMCPFn          = createClaudeCodeUserMCP
 
 	// resolveMiseNodeVersionFn resolves the active Node version managed by mise.
@@ -97,7 +108,7 @@ const claudeCodePluginListTimeout = 2 * time.Second // bounds only the read-only
 const openCodeSubagentStatuslinePlugin = "opencode-subagent-statusline"
 
 const (
-	piGentleEngramPackage             = "npm:gentle-engram@0.3.0"
+	piGentleEngramPackage             = "npm:gentle-engram@0.9.0"
 	piLegacyGentleEngramPackage       = "npm:gentle-engram@0.1.8"
 	piPreviousGentleEngramPackage     = "npm:gentle-engram@0.1.11"
 	piPriorGentleEngramPackage        = "npm:gentle-engram@0.1.12"
@@ -105,6 +116,7 @@ const (
 	piFormerGentleEngramPackage       = "npm:gentle-engram@0.1.15"
 	piEarlierGentleEngramPackage      = "npm:gentle-engram@0.1.16"
 	piPriorReleaseGentleEngramPackage = "npm:gentle-engram@0.2.0"
+	piLastReleaseGentleEngramPackage  = "npm:gentle-engram@0.3.0"
 )
 
 // claudeCodeMCPTools are the MCP tool permission names for the agent profile
@@ -146,98 +158,77 @@ const windowsHookCommandMarkerPrefix = "# engram-windows-hook-command-v1: "
 // Engram command. installCodex resolves the command before it writes any setup
 // state so Windows cannot persist a PATH-dependent fallback.
 func codexEngramBlockStr(command string) string {
-	return "[mcp_servers.engram]\ncommand = " + fmt.Sprintf("%q", command) + "\nargs = [\"mcp\", \"--tools=agent\"]"
+	return formatCodexEngramBlock(command, "--tools=agent")
+}
+
+func formatCodexEngramBlock(command, toolFlag string) string {
+	return fmt.Sprintf("[mcp_servers.engram]\ncommand = %q\nargs = [\"mcp\", %q]", command, toolFlag)
 }
 
 const memoryProtocolMarkdown = `## Engram Persistent Memory — Protocol
 
 You have access to Engram, a persistent memory system that survives across sessions and compactions.
+The agent MUST follow this protocol without waiting for activation.
 
-### WHEN TO SAVE (mandatory — not optional)
+## AVAILABLE TOOLS
 
-Call mem_save IMMEDIATELY after any of these:
-- Bug fix completed
-- Architecture or design decision made
-- Non-obvious discovery about the codebase
-- Configuration change or environment setup
-- Pattern established (naming, structure, convention)
-- User preference or constraint learned
+Use the Engram tools actually exposed by your host. The names below are logical
+names; use the host-specific registered names for calls. Availability and tool
+discovery depend on the host, not a universal bootstrap or deferred-tool split.
 
-Format for mem_save:
-- **title**: Verb + what — short, searchable (e.g. "Fixed N+1 query in UserList", "Chose Zustand over Redux")
-- **type**: bugfix | decision | architecture | discovery | pattern | config | preference
-- **scope**: project (default) | personal | global
-- **topic_key** (optional, recommended for evolving decisions): stable key like architecture/auth-model
-- **content**:
-  **What**: One sentence — what was done
-  **Why**: What motivated it (user request, bug, performance, etc.)
-  **Where**: Files or paths affected
-  **Learned**: Gotchas, edge cases, things that surprised you (omit if none)
+- mem_save, mem_search, mem_context, mem_session_summary
+- mem_get_observation, mem_save_prompt, mem_current_project, mem_judge, mem_compare
+- mem_update, mem_review, mem_pin, mem_unpin, mem_suggest_topic_key
+- mem_session_start, mem_session_end, mem_doctor, mem_capture_passive
 
-### Topic update rules (mandatory)
+**Fallback**: If tools are unexpectedly unavailable, run engram setup <agent>
+with your host's supported agent name and restart that host. Setup repairs its
+Engram registration; use that host's configuration and discovery conventions.
 
-- Different topics must not overwrite each other (e.g. architecture vs bugfix)
-- Reuse the same topic_key to update an evolving topic instead of creating new observations
-- If unsure about the key, call mem_suggest_topic_key first and then reuse it
-- Use mem_update when you have an exact observation ID to correct
+## SELECTIVE MEMORY
 
-### DELIVERY GUARANTEE
+Persist verified knowledge that is durable and costly to reconstruct: decisions with rationale,
+non-obvious root causes, real constraints, and resumption-relevant pending work.
+Group related conclusions deliberately, not every task, response, or event.
+Exclude secrets, private data, speculation, raw dumps, and routine progress.
+
+Search when materially useful for recall or related work; mere project mentions do not require a search.
+For recall: mem_context, then mem_search with distinctive keywords, then mem_get_observation for full content.
+Narrow by project/type after broad recall as needed.
+
+For selected writes, use mem_search on the bounded topic in the intended project and scope before writing.
+Read candidates in full with mem_get_observation; snippets are not identity evidence.
+For the same bounded topic use mem_update by ID: keep topic_key, preserve every still-valid fact,
+and record superseded facts as history. For a genuinely new topic use mem_save with a deliberate,
+distinct topic_key. If already covered, write nothing.
+On ambiguous identity or failed lookup, do not overwrite or fall back to a duplicate save.
+A failed read is not evidence of absence. A suggested topic_key is a hint, not proof of identity.
+Never merge across projects or scopes. Structure content as What, Why, Where, Learned.
+
+Honestly report unavailable memory evidence; never claim unconfirmed persistence.
+Do not blindly repeat writes. Complete unrelated work even if bookkeeping fails.
+Do not add per-event learning sections or ceremonial delivery blocks.
+
+## DELIVERY GUARANTEE
 
 Memory operations are internal bookkeeping, never the user-facing answer. Complete required memory work before composing the completed-task reply; send the complete answer as the final message of the turn with no later tool calls. If memory work fails or needs follow-up, still send the answer.
 
-### WHEN TO SEARCH MEMORY
+## SESSION CLOSE PROTOCOL (REQUIRED)
 
-When the user asks to recall something — any variation of "remember", "recall", "what did we do",
-"how did we solve", "recordar", "acordate", "qué hicimos", or references to past work:
-1. First call mem_context — checks recent session history (fast, cheap)
-2. If not found, call mem_search with relevant keywords (FTS5 full-text search)
-3. If you find a match, use mem_get_observation for full untruncated content
+At significant explicit closure or handoff, call mem_session_summary with Goal, Instructions,
+Discoveries, Accomplished, Next Steps, Relevant Files. Ordinary task completion does not require a summary.
+Summary persistence does not end the session. Follow the host-specific lifecycle
+contract; adapters may own registration and closure independently of summaries.
 
-Also search memory PROACTIVELY when:
-- Starting work on something that might have been done before
-- The user mentions a topic you have no context on — check if past sessions covered it
+### PASSIVE CAPTURE — adapter-specific safety net
 
-### SESSION CLOSE PROTOCOL (mandatory)
-
-Before ending a session or saying "done" / "listo" / "that's it", you MUST:
-1. Call mem_session_summary with the structure below.
-2. Call mem_session_end with the active session id and an optional summary of work completed.
-
-mem_session_summary structure:
-
-## Goal
-[What we were working on this session]
-
-## Instructions
-[User preferences or constraints discovered — skip if none]
-
-## Discoveries
-- [Technical findings, gotchas, non-obvious learnings]
-
-## Accomplished
-- [Completed items with key details]
-
-## Next Steps
-- [What remains to be done — for the next session]
-
-## Relevant Files
-- path/to/file — [what it does or what changed]
-
-This is NOT optional. If you skip this, the next session starts blind.
-
-### PASSIVE CAPTURE — automatic learning extraction
-
-When completing a task or subtask, include a "## Key Learnings:" section at the end of your response
-with numbered items. Engram will automatically extract and save these as observations.
-
-Example:
-## Key Learnings:
-
-1. bcrypt cost=12 is the right balance for our server performance
-2. JWT refresh tokens need atomic rotation to prevent race conditions
+Automatic capture is adapter-specific: supported adapters forward
+eligible delegated/subagent tool outputs for extraction. Ordinary responses are
+not universally captured; writing the section alone does not guarantee storage.
+Use mem_save as the primary path for significant, verified knowledge.
 
 You can also call mem_capture_passive(content) directly with any text that contains a learning section.
-This is a safety net — it captures knowledge even if you forget to call mem_save explicitly.
+This explicit extraction path is a safety net, not a replacement for mem_save.
 
 ### AFTER COMPACTION
 
@@ -246,13 +237,13 @@ If you see a message about compaction or context reset, or if you see "FIRST ACT
 2. Then call mem_context to recover any additional context from previous sessions
 3. Only THEN continue working
 
-Do not skip step 1. Without it, everything done before compaction is lost from memory.
-`
+Do not skip step 1. Without it, everything done before compaction is lost from memory.`
 
 const geminiSessionCloseInstruction = `
 
 ### GEMINI CLI SESSION CLOSE (mandatory)
 
+Only at actual session closure (not ordinary task completion):
 After mem_session_summary succeeds, call mem_session_end before closing the session.
 Do not call mem_session_end before mem_session_summary.
 `
@@ -313,12 +304,12 @@ func piAgentDir() string {
 }
 
 func installPi() (*Result, error) {
-	if _, err := runCommand("pi", "install", piGentleEngramPackage); err != nil {
+	agentDir := piAgentDir()
+	settingsPath := filepath.Join(agentDir, "settings.json")
+	if err := installPiPackage(settingsPath); err != nil {
 		return nil, fmt.Errorf("install %s: %w", piGentleEngramPackage, err)
 	}
 
-	agentDir := piAgentDir()
-	settingsPath := filepath.Join(agentDir, "settings.json")
 	files := 0
 
 	// ensurePiNpmCommand must run before ensurePiPackageSettings so that a single
@@ -361,15 +352,17 @@ func ensurePiPackageSettings(settingsPath string) (bool, error) {
 		var pkg string
 		if err := json.Unmarshal(raw, &pkg); err == nil {
 			switch pkg {
-			case piLegacyGentleEngramPackage, piPreviousGentleEngramPackage, piPriorGentleEngramPackage, piPredecessorGentleEngramPackage, piFormerGentleEngramPackage, piEarlierGentleEngramPackage, piPriorReleaseGentleEngramPackage:
-				changed = true
-				continue
 			case piGentleEngramPackage:
 				if hasGentleEngramPackage {
 					changed = true
 					continue
 				}
 				hasGentleEngramPackage = true
+			default:
+				if isPiManagedPackage(pkg) {
+					changed = true
+					continue
+				}
 			}
 		}
 		updatedPackages = append(updatedPackages, raw)
@@ -1020,43 +1013,48 @@ func installClaudeCode() (*Result, error) {
 		}
 	}
 
-	// Step 1: Add marketplace (idempotent — if already added, claude will say so)
-	addOut, err := runCommand(claudeBin, "plugin", "marketplace", "add", claudeCodeMarketplace)
-	addOutputStr := strings.TrimSpace(string(addOut))
+	managed, release, err := protectManagedClaudeMarketplace(claudeBin)
 	if err != nil {
-		// If marketplace is already added, that's fine
-		if !strings.Contains(addOutputStr, "already") {
-			return nil, fmt.Errorf("marketplace add failed: %s", addOutputStr)
+		return nil, err
+	}
+	defer release()
+	run := claudeOrdinarySetupRunner(managed)
+	if !managed {
+		// Add marketplace (idempotent — if already added, claude will say so).
+		addOut, err := run(claudeBin, "plugin", "marketplace", "add", claudeCodeMarketplace)
+		addOutputStr := strings.TrimSpace(string(addOut))
+		if err != nil && (errors.Is(err, context.DeadlineExceeded) || !strings.Contains(addOutputStr, "already")) {
+			return nil, claudeSetupCommandError("marketplace add failed", addOutputStr, err)
 		}
 	}
 
 	// Step 2: Install the plugin
-	installOut, err := runCommand(claudeBin, "plugin", "install", "engram")
+	installOut, err := run(claudeBin, "plugin", "install", "engram")
 	installOutputStr := strings.TrimSpace(string(installOut))
 	if err != nil {
 		// If plugin is already installed, that's fine
-		if !strings.Contains(installOutputStr, "already") {
-			return nil, fmt.Errorf("plugin install failed: %s", installOutputStr)
+		if errors.Is(err, context.DeadlineExceeded) || !strings.Contains(installOutputStr, "already") {
+			return nil, claudeSetupCommandError("plugin install failed", installOutputStr, err)
 		}
 	}
 
 	// An existing installation is not necessarily current. Refresh the catalog
 	// before updating the cached plugin, regardless of install's exit status.
 	if strings.Contains(installOutputStr, "already") {
-		updateOut, updateErr := runCommand(claudeBin, "plugin", "marketplace", "update", "engram")
+		updateOut, updateErr := run(claudeBin, "plugin", "marketplace", "update", "engram")
 		if updateErr != nil {
-			return nil, fmt.Errorf("marketplace update failed: %s", strings.TrimSpace(string(updateOut)))
+			return nil, claudeSetupCommandError("marketplace update failed", strings.TrimSpace(string(updateOut)), updateErr)
 		}
-		updateOut, updateErr = runCommand(claudeBin, "plugin", "update", "engram@engram", "--scope", "user")
+		updateOut, updateErr = run(claudeBin, "plugin", "update", "engram@engram", "--scope", "user")
 		if updateErr != nil {
-			return nil, fmt.Errorf("plugin update failed: %s", strings.TrimSpace(string(updateOut)))
+			return nil, claudeSetupCommandError("plugin update failed", strings.TrimSpace(string(updateOut)), updateErr)
 		}
 	}
 
 	// Step 3: Claude CLI owns user-scope MCP writes. Engram only reads the
 	// documented config structure to make this idempotent and verify the result.
 	mcpConfigured := false
-	if err := writeClaudeCodeUserMCPFn(); err != nil {
+	if err := writeClaudeCodeUserMCPFn(run); err != nil {
 		// Non-fatal: the plugin installs, but MCP tools remain unavailable until
 		// Claude can register the user-scope server.
 		fmt.Fprintf(os.Stderr, "warning: could not register Claude Code user MCP server (%s): %v\n", ClaudeCodeUserMCPPath(), err)
@@ -1071,6 +1069,13 @@ func installClaudeCode() (*Result, error) {
 		Destination:   claudeCodeConfigRoot(home),
 		MCPConfigured: mcpConfigured,
 	}, nil
+}
+
+func claudeSetupCommandError(label, output string, err error) error {
+	if output == "" || errors.Is(err, context.DeadlineExceeded) {
+		return fmt.Errorf("%s: %w", label, err)
+	}
+	return fmt.Errorf("%s: %s", label, output)
 }
 
 // claudeCodeConfigRoot returns the Claude Code config directory: honors
@@ -1098,12 +1103,6 @@ func ClaudeCodeUserMCPPath() string {
 		return filepath.Join(home, ".claude.json")
 	}
 	return filepath.Join(claudeCodeConfigRoot(home), ".claude.json")
-}
-
-// writeClaudeCodeUserMCP is retained as the normal setup seam. It delegates all
-// registration writes to Claude CLI through EnsureClaudeCodeUserMCP.
-func writeClaudeCodeUserMCP() error {
-	return EnsureClaudeCodeUserMCP()
 }
 
 func createClaudeCodeUserMCP(string, []byte, os.FileMode) error {
@@ -1179,7 +1178,7 @@ func inspectClaudeCodeUserMCP(command string) (claudeCodeMCPState, error) {
 	return claudeCodeMCPConflict, nil
 }
 
-func claudeCodeExpectedEngramCommand() (string, error) {
+func resolveAbsoluteEngramCommand() (string, error) {
 	exe, err := osExecutable()
 	if err != nil {
 		return "", fmt.Errorf("resolve binary path: %w", err)
@@ -1187,11 +1186,8 @@ func claudeCodeExpectedEngramCommand() (string, error) {
 	return claudeCodeEngramCommand(exe)
 }
 
-// EnsureClaudeCodeUserMCP registers an absent user-scope server through Claude
-// CLI, verifies it by re-reading Claude's config, and never overwrites a
-// pre-existing registration.
-func EnsureClaudeCodeUserMCP() error {
-	command, err := claudeCodeExpectedEngramCommand()
+func ensureClaudeCodeUserMCP(run claudeSetupRunner) error {
+	command, err := resolveAbsoluteEngramCommand()
 	if err != nil {
 		return err
 	}
@@ -1211,7 +1207,7 @@ func EnsureClaudeCodeUserMCP() error {
 		return fmt.Errorf("locate claude CLI: %w", err)
 	}
 	addArgs := []string{"mcp", "add", "--transport", "stdio", "--scope", "user", "engram", "--", command, "mcp", "--tools=agent"}
-	if _, addErr := runCommand(claudeBin, addArgs...); addErr != nil {
+	if _, addErr := run(claudeBin, addArgs...); addErr != nil {
 		state, inspectErr := inspectClaudeCodeUserMCP(command)
 		if inspectErr != nil {
 			return fmt.Errorf("claude MCP add failed: %w; recheck failed: %v", addErr, inspectErr)
@@ -1235,7 +1231,7 @@ func EnsureClaudeCodeUserMCP() error {
 	} else if state == claudeCodeMCPConflict {
 		verification = fmt.Errorf("verify Claude Code MCP registration: registered entry conflicts with expected stdio command")
 	}
-	if _, rollbackErr := runCommand(claudeBin, "mcp", "remove", "engram", "--scope", "user"); rollbackErr != nil {
+	if _, rollbackErr := run(claudeBin, "mcp", "remove", "engram", "--scope", "user"); rollbackErr != nil {
 		return fmt.Errorf("%v; rollback Claude MCP registration: %w", verification, rollbackErr)
 	}
 	return verification
@@ -1252,6 +1248,22 @@ func ClaudeCodeSettingsPath() string {
 // permissions.allow so Claude Code doesn't prompt for confirmation on each call.
 // Idempotent: skips tools already present in the list.
 func AddClaudeCodeAllowlist() error {
+	return addClaudeCodePermissionTools(claudeCodeMCPTools)
+}
+
+// AddClaudeCodeMemoryWriteAllowlist is an explicit, finite permission opt-in.
+// Keep this list independent of profiles: new tools must not widen prior consent.
+func AddClaudeCodeMemoryWriteAllowlist() error {
+	tools := map[string]bool{
+		"mem_save": true, "mem_update": true, "mem_review": true,
+		"mem_save_prompt": true, "mem_pin": true, "mem_unpin": true,
+		"mem_session_summary": true, "mem_session_start": true, "mem_session_end": true,
+		"mem_capture_passive": true, "mem_judge": true, "mem_compare": true,
+	}
+	return addClaudeCodePermissionTools(claudeCodePermissionTools(tools))
+}
+
+func addClaudeCodePermissionTools(tools []string) error {
 	settingsPath := ClaudeCodeSettingsPath()
 
 	// Read existing settings (or start fresh)
@@ -1269,6 +1281,10 @@ func AddClaudeCodeAllowlist() error {
 		}
 	}
 
+	if config == nil {
+		return fmt.Errorf("parse settings: expected an object")
+	}
+
 	// Parse or create permissions block
 	var permissions map[string]json.RawMessage
 	if raw, exists := config["permissions"]; exists {
@@ -1277,6 +1293,10 @@ func AddClaudeCodeAllowlist() error {
 		}
 	} else {
 		permissions = make(map[string]json.RawMessage)
+	}
+
+	if permissions == nil {
+		return fmt.Errorf("parse permissions: expected an object")
 	}
 
 	// Parse or create allow list
@@ -1295,7 +1315,7 @@ func AddClaudeCodeAllowlist() error {
 
 	// Add only missing tools
 	added := 0
-	for _, tool := range claudeCodeMCPTools {
+	for _, tool := range tools {
 		if !existing[tool] {
 			allowList = append(allowList, tool)
 			added++
@@ -1706,7 +1726,16 @@ func injectCodexMCP(configPath, command string) error {
 	}
 
 	bom, content := splitCodexBOM(string(data))
-	updated := upsertCodexEngramBlock(content, command)
+	for _, key := range []string{"model_instructions_file", "experimental_compact_prompt_file"} {
+		content, err = removeTopLevelTOMLKey(content, key)
+		if err != nil {
+			return fmt.Errorf("prepare Codex config: %w", err)
+		}
+	}
+	updated, err := upsertCodexEngramBlock(content, command)
+	if err != nil {
+		return fmt.Errorf("prepare Codex config: %w", err)
+	}
 	updated = upsertCodexWindowsHookMarker(updated, command, runtimeGOOS == "windows")
 	updated = bom + updated
 	if err := writeFileFn(configPath, []byte(updated), 0644); err != nil {
@@ -1743,7 +1772,7 @@ func writeCodexMemoryInstructionFiles() (string, error) {
 // files wiped Codex's base prompt ("You are Codex, ...") and degraded the agent.
 // Engram now delivers the Memory Protocol additively through the plugin hooks
 // (SessionStart / UserPromptSubmit / PostCompact) and the engram-memory skill,
-// so it must not set these keys.
+// so it MUST NOT set these keys.
 //
 // Stripping them here — rather than merely not writing them — heals configs that
 // older versions already broke: the next `engram setup codex` removes them.
@@ -1758,9 +1787,15 @@ func injectCodexMemoryConfig(configPath string) error {
 	}
 
 	bom, content := splitCodexBOM(string(data))
-	content = strings.ReplaceAll(content, "\r\n", "\n")
-	content = removeTopLevelTOMLKey(content, "model_instructions_file")
-	content = removeTopLevelTOMLKey(content, "experimental_compact_prompt_file")
+	for _, key := range []string{"model_instructions_file", "experimental_compact_prompt_file"} {
+		content, err = removeTopLevelTOMLKey(content, key)
+		if err != nil {
+			return fmt.Errorf("prepare Codex config: %w", err)
+		}
+	}
+	if data != nil && bom+content == string(data) {
+		return nil
+	}
 
 	if err := writeFileFn(configPath, []byte(bom+content), 0644); err != nil {
 		return fmt.Errorf("write config: %w", err)
@@ -1777,48 +1812,19 @@ func splitCodexBOM(content string) (string, string) {
 	return "", content
 }
 
-func upsertCodexEngramBlock(content, command string) string {
-	content = strings.ReplaceAll(content, "\r\n", "\n")
-	lines := strings.Split(content, "\n")
-
-	var kept []string
-	for i := 0; i < len(lines); {
-		trimmed := strings.TrimSpace(lines[i])
-		if trimmed == "[mcp_servers.engram]" {
-			i++
-			for i < len(lines) {
-				next := strings.TrimSpace(lines[i])
-				if strings.HasPrefix(next, "[") && strings.HasSuffix(next, "]") {
-					break
-				}
-				i++
-			}
-			continue
-		}
-
-		kept = append(kept, lines[i])
-		i++
-	}
-
-	base := strings.TrimSpace(strings.Join(kept, "\n"))
-	block := codexEngramBlockStr(command)
-	if base == "" {
-		return block + "\n"
-	}
-
-	return base + "\n\n" + block + "\n"
-}
-
 // upsertCodexWindowsHookMarker replaces setup-owned markers only while they
 // are the first physical lines in the file. Later lookalikes are opaque TOML or
 // user content: the Windows hook reads only line 1 and must ignore them.
 func upsertCodexWindowsHookMarker(content, command string, enabled bool) string {
-	content = strings.ReplaceAll(content, "\r\n", "\n")
-	lines := strings.Split(content, "\n")
-	for len(lines) > 0 && strings.HasPrefix(lines[0], windowsHookCommandMarkerPrefix) {
-		lines = lines[1:]
+	eol := codexLineEnding(content)
+	body := content
+	for strings.HasPrefix(body, windowsHookCommandMarkerPrefix) {
+		if i := strings.IndexByte(body, '\n'); i >= 0 {
+			body = body[i+1:]
+		} else {
+			body = ""
+		}
 	}
-	body := strings.Join(lines, "\n")
 
 	if !enabled {
 		return body
@@ -1832,34 +1838,9 @@ func upsertCodexWindowsHookMarker(content, command string, enabled bool) string 
 	}
 	marker := windowsHookCommandMarkerPrefix + string(encodedCommand)
 	if body == "" {
-		return marker + "\n"
+		return marker + eol
 	}
-	return marker + "\n" + body
-}
-
-// removeTopLevelTOMLKey drops any `key = ...` assignment line from the content.
-// Match the exact unquoted key with TOML space/tab whitespace before '='.
-// Preserve prefix keys, table entries, and a leading BOM.
-func removeTopLevelTOMLKey(content, key string) string {
-	bom := ""
-	if strings.HasPrefix(content, "\ufeff") {
-		bom, content = "\ufeff", strings.TrimPrefix(content, "\ufeff")
-	}
-	content = strings.ReplaceAll(content, "\r\n", "\n")
-	lines := strings.Split(content, "\n")
-	kept := make([]string, 0, len(lines))
-	inTable := false
-	for _, line := range lines {
-		trimmed := strings.TrimLeft(line, " \t")
-		if strings.HasPrefix(trimmed, "[") {
-			inTable = true
-		}
-		if !inTable && strings.HasPrefix(trimmed, key) && strings.HasPrefix(strings.TrimLeft(strings.TrimPrefix(trimmed, key), " \t"), "=") {
-			continue
-		}
-		kept = append(kept, line)
-	}
-	return bom + strings.Join(kept, "\n")
+	return marker + eol + body
 }
 
 // ─── Platform paths ──────────────────────────────────────────────────────────

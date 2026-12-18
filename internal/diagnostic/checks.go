@@ -2,6 +2,7 @@ package diagnostic
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"sort"
@@ -165,18 +166,40 @@ func (c SessionProjectDirectoryMismatchCheck) Run(ctx context.Context, scope Sco
 		if !decision.shouldReportDirectoryMismatch() {
 			continue
 		}
+		aliases, err := sessionProjectAliases(scope, session.Directory)
+		if err != nil {
+			return CheckResult{}, err
+		}
 		findings = append(findings, Finding{
 			CheckID:              c.Code(),
 			Severity:             SeverityWarning,
 			ReasonCode:           "session_project_directory_mismatch",
 			Message:              "Session project does not match the project inferred from its directory.",
 			Why:                  "Project/directory drift can cause agents to retrieve or save memories under the wrong project scope.",
-			Evidence:             mustJSON(map[string]any{"session_id": session.ID, "session_project": session.Project, "directory": session.Directory, "directory_project": directoryProject.Project, "directory_project_source": directoryProject.Source, "directory_project_path": directoryProject.Path}),
+			Evidence:             mustJSON(map[string]any{"session_id": session.ID, "session_project": session.Project, "directory": session.Directory, "directory_project": directoryProject.Project, "directory_project_source": directoryProject.Source, "directory_project_path": directoryProject.Path, "project_aliases": aliases}),
 			SafeNextStep:         "Review the session evidence and use explicit `--project`/MCP project overrides until the project naming is consolidated.",
 			RequiresConfirmation: true,
 		})
 	}
 	return resultFromFindings(c.Code(), map[string]any{"sessions_evaluated": len(sessions)}, findings), nil
+}
+
+// sessionProjectAliases uses the same root-only candidate as alias resolve.
+// Aliases are diagnostic evidence and a veto, never ownership authority.
+func sessionProjectAliases(scope Scope, directory string) (*store.ProjectAliasResolution, error) {
+	if strings.TrimSpace(directory) == "" {
+		return &store.ProjectAliasResolution{}, nil
+	}
+	candidate, err := projectpkg.DeriveRoutingCandidate(projectpkg.RoutingCandidateInput{GitRoot: projectpkg.ObserveGitRoot(directory), Directory: directory})
+	if err != nil {
+		if !errors.Is(err, projectpkg.ErrInvalidProjectName) {
+			return nil, err
+		}
+		// A legal filesystem root need not be a valid project key. It supplies
+		// no key alias evidence, but the exact cwd alias still applies.
+		candidate.Key = ""
+	}
+	return scope.Store.ResolveProjectAlias(candidate.Key, candidate.Directory)
 }
 
 func detectSessionDirectoryProject(scope Scope, cache map[string]DetectedProject, directory string) (DetectedProject, bool) {
@@ -231,13 +254,17 @@ func (c ManualSessionNameProjectMismatchCheck) Run(ctx context.Context, scope Sc
 		if !decision.shouldReportManualNameMismatch() {
 			continue
 		}
+		aliases, err := sessionProjectAliases(scope, session.Directory)
+		if err != nil {
+			return CheckResult{}, err
+		}
 		findings = append(findings, Finding{
 			CheckID:              c.Code(),
 			Severity:             SeverityWarning,
 			ReasonCode:           "manual_session_name_project_mismatch",
 			Message:              "Manual session name suffix does not match sessions.project.",
 			Why:                  "Manual session naming drift cannot prove project ownership and must not be auto-rescued.",
-			Evidence:             mustJSON(map[string]any{"session_id": session.ID, "session_name": session.Name, "session_project": session.Project, "ownership_mode": session.OwnershipMode, "name_project": nameProject}),
+			Evidence:             mustJSON(map[string]any{"session_id": session.ID, "session_name": session.Name, "session_project": session.Project, "ownership_mode": session.OwnershipMode, "name_project": nameProject, "project_aliases": aliases}),
 			SafeNextStep:         "Review the persisted project, then use the ownership rescue command deliberately; its SQLite backup is the rollback point.",
 			RequiresConfirmation: true,
 		})
@@ -379,8 +406,14 @@ func (c SyncMutationRequiredFieldsCheck) Run(ctx context.Context, scope Scope) (
 	if err != nil {
 		return CheckResult{}, err
 	}
+	usesCloudSync, err := cloudSyncInUse(scope)
+	if err != nil {
+		return CheckResult{}, err
+	}
+	invalidProjects := make(map[string]bool)
 	blocking := make([]Finding, 0)
 	terminal := make([]Finding, 0)
+	locallyAcknowledged := 0
 	for _, observation := range sourceObservations {
 		blocking = append(blocking, Finding{
 			CheckID:              c.Code(),
@@ -389,16 +422,19 @@ func (c SyncMutationRequiredFieldsCheck) Run(ctx context.Context, scope Scope) (
 			Message:              fmt.Sprintf("Observation source row %d is missing required fields: %s", observation.ID, strings.Join(observation.MissingFields, ", ")),
 			Why:                  "A corrupt local observation source can produce rejected cloud payloads even when no pending mutation remains to diagnose.",
 			Evidence:             mustJSON(observation),
-			SafeNextStep:         syncMutationRequiredFieldsRepairHint(scope.Project),
+			SafeNextStep:         observationSourceRepairHint(scope.Project, observation.MissingFields),
 			RequiresConfirmation: true,
 		})
 	}
 	for _, mutation := range mutations {
-		// A quarantined row is an explicit, already-taken disposition: it no
-		// longer reaches transport, so it must not keep doctor blocked. It stays
-		// reported as non-blocking evidence of what was dropped from sync.
 		switch strings.TrimSpace(mutation.Disposition) {
+		case "acked_local_no_pipeline":
+			// Legacy local acknowledgements have no cloud ack timestamp,
+			// but the row is no longer awaiting delivery.
+			locallyAcknowledged++
+			continue
 		case store.SyncMutationDispositionQuarantined:
+			// Keep quarantined rows as non-blocking audit evidence.
 			terminal = append(terminal, c.quarantinedFinding(mutation))
 			continue
 		case store.SyncMutationDispositionSuperseded:
@@ -410,8 +446,22 @@ func (c SyncMutationRequiredFieldsCheck) Run(ctx context.Context, scope Scope) (
 			continue
 		}
 		validation := store.ValidateSyncMutationPayload(mutation.Entity, mutation.Op, mutation.Payload, mutation.EntityKey)
+		// Journaling is unconditional, so global rows on local-only installs are
+		// legitimate. Once Cloud is in use, match pushPage's project-column guard.
+		if usesCloudSync && (mutation.Project == "" || strings.TrimSpace(mutation.Project) != mutation.Project) {
+			invalidProjects[mutation.Project] = true
+			if validation.ReasonCode == "" {
+				validation.ReasonCode = "sync_mutation_project_invalid"
+				validation.Message = "Pending cloud mutation has an empty or padded project column."
+				validation.MissingFields = []string{"mutation.project"}
+			}
+		}
 		if validation.ReasonCode == "" {
 			continue
+		}
+		repairProject := scope.Project
+		if invalidProjects[mutation.Project] {
+			repairProject = "" // Raw padded owners require an unscoped repair.
 		}
 		blocking = append(blocking, Finding{
 			CheckID:              c.Code(),
@@ -420,13 +470,11 @@ func (c SyncMutationRequiredFieldsCheck) Run(ctx context.Context, scope Scope) (
 			Message:              validation.Message,
 			Why:                  "A pending sync mutation with missing required fields can block safe cloud replication and must fail loudly instead of being silently dropped.",
 			Evidence:             mustJSON(map[string]any{"seq": mutation.Seq, "target_key": mutation.TargetKey, "project": mutation.Project, "entity": mutation.Entity, "op": mutation.Op, "entity_key": mutation.EntityKey, "missing_fields": validation.MissingFields}),
-			SafeNextStep:         syncMutationRequiredFieldsRepairHint(scope.Project),
+			SafeNextStep:         syncMutationRequiredFieldsRepairHint(repairProject),
 			RequiresConfirmation: true,
 		})
 	}
-	// Quarantined rows are already-taken dispositions, so they never count as
-	// work still pending delivery.
-	evidence := map[string]any{"pending_mutations_evaluated": len(mutations) - len(terminal), "corrupt_source_observations": len(sourceObservations)}
+	evidence := map[string]any{"pending_mutations_evaluated": len(mutations) - len(terminal) - locallyAcknowledged, "corrupt_source_observations": len(sourceObservations)}
 	if len(terminal) > 0 {
 		evidence["terminal_mutations"] = len(terminal)
 	}
@@ -443,10 +491,6 @@ func (c SyncMutationRequiredFieldsCheck) Run(ctx context.Context, scope Scope) (
 	// while cloud sync is configured and running. The gate is deliberately
 	// placed after the payload/quarantine pass so a local-only install still
 	// gets its quarantined evidence reported instead of silently dropped.
-	usesCloudSync, err := cloudSyncInUse(scope)
-	if err != nil {
-		return CheckResult{}, err
-	}
 	if !usesCloudSync {
 		return resultFromFindings(c.Code(), evidence, rollUp()), nil
 	}
@@ -459,6 +503,9 @@ func (c SyncMutationRequiredFieldsCheck) Run(ctx context.Context, scope Scope) (
 	}
 	scopedProject := normalizeProjectName(scope.Project)
 	for _, projectCount := range nonEnrolledCounts {
+		if invalidProjects[projectCount.Project] {
+			continue // Already reported as metadata corruption, not missing enrollment.
+		}
 		project := normalizeProjectName(projectCount.Project)
 		if scopedProject != "" && project != scopedProject {
 			continue
@@ -475,6 +522,16 @@ func (c SyncMutationRequiredFieldsCheck) Run(ctx context.Context, scope Scope) (
 		})
 	}
 	return resultFromFindings(c.Code(), evidence, rollUp()), nil
+}
+
+func observationSourceRepairHint(project string, missingFields []string) string {
+	hint := syncMutationRequiredFieldsRepairHint(project)
+	for _, field := range missingFields {
+		if field == "type" || field == "content" {
+			return hint + " Repair cannot reconstruct missing type or content; manual investigation is required. Inspect source_unrepairable in the repair output."
+		}
+	}
+	return hint + " Only titles recoverable from existing content can be repaired; sources without a recoverable title require manual investigation and appear in source_unrepairable."
 }
 
 func syncMutationRequiredFieldsRepairHint(project string) string {
@@ -589,9 +646,13 @@ func (c SyncTargetClosedSpaceCheck) Run(ctx context.Context, scope Scope) (Check
 		if closed[state.TargetKey] {
 			continue
 		}
+		severity := SeverityError
+		if state.UnackedMutations == 0 {
+			severity = SeverityWarning
+		}
 		findings = append(findings, Finding{
 			CheckID:    c.Code(),
-			Severity:   SeverityError,
+			Severity:   severity,
 			ReasonCode: ReasonForeignSyncTarget,
 			Message:    fmt.Sprintf("Sync target %q is outside the closed set of legitimate sync targets.", state.TargetKey),
 			Why:        "A sync_state row for an unknown target records sync progress no configured delivery pipeline can ever advance, so its state can silently rot while appearing live.",

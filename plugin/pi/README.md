@@ -19,6 +19,67 @@ Pi is great at doing the work in front of it. The problem is everything around t
 
 Engram is persistent memory for AI coding agents. `gentle-engram` connects Pi to that memory so your agent can save the useful parts of a session and retrieve them later — without stuffing raw tool output back into the prompt.
 
+## Shared daemon lifecycle
+
+Without an explicit `ENGRAM_URL` or session-owned mode, the companion starts the
+local server with `engram run -d`. The standard `engram ps`, `stop`, `logs` and
+`restart` commands can manage that daemon. This is a bounded capability probe,
+not a SemVer assumption: supported releases and source builds reporting `main`
+both use it, while older cores or a failed daemon handoff fall back to detached
+`engram serve`.
+
+## Opt-in session-owned HTTP transport
+
+Unset `ENGRAM_SERVER_MODE` to retain the existing shared-daemon behavior. To use
+an EOF-bound private child with supporting published core and companion releases:
+
+```sh
+env -u ENGRAM_URL -u ENGRAM_PORT -u ENGRAM_SOCKET ENGRAM_SERVER_MODE=session-owned pi
+```
+
+Only literal `session-owned` is accepted when the variable is present; empty,
+whitespace and other values fail closed. Explicit URL, port or socket environment
+variables (even empty ones) conflict with owned mode. Managed external URLs and
+shared daemons remain unchanged when the mode is absent; they are never stopped
+on companion shutdown.
+
+The companion spawns `engram serve --session-owned` non-detached, retains its
+stdin pipe, and supplies a fresh random 256-bit hex `ENGRAM_TOKEN` to that child.
+The CLI rejects conflicting transport configuration and missing/invalid tokens
+before opening the store. It binds only `127.0.0.1:0`, then emits one newline-ended
+JSON record on stdout (at most 1024 bytes):
+
+```json
+{"protocol":"engram-session-owned-v1","endpoint":"http://127.0.0.1:49152","pid":1234,"instance_id":"00000000000000000000000000000000"}
+```
+
+The record contains runtime identity, **not credentials**. No extra fields,
+nonliteral loopback URLs, invalid ports or mismatched child PIDs are accepted.
+All HTTP routes, including health, reads, writes and recovery lookups, require
+`Authorization: Bearer <ENGRAM_TOKEN>`. The token stays private to the child and
+companion; do not log it or place it in the readiness record.
+
+Closing the owning pipe or losing the parent also cancels startup waits for the
+instance-identity and migration locks, before identity publication or opening
+SQLite. Startup remains synchronous; no store work is abandoned in a goroutine.
+After startup, EOF stops the server through normal background-work cleanup and
+HTTP drain. Shared/default startup retains its existing lock-wait behavior. Companion shutdown allows six seconds
+for EOF cleanup, then signals only the exact retained live child (SIGTERM, then
+SIGKILL after a further second). Reload closes the transport without ending the
+conversation. Multiple hosted roots sharing this module retain the child until
+the last owner shuts down, including roots without a valid session ID.
+
+The package advertises `engram.sessionOwned: 1` alongside `engram.startupPolicy: 1`.
+Bundled launchers must require this capability and the actual CLI/readiness protocol,
+not schema equality, a guessed release version or store identity. The previously
+published companion 0.4.2 does not advertise this new capability; the source metadata
+is not a claim that a supporting release has already been published.
+An older core that rejects the flag or returns unsupported readiness disables
+memory with upgrade guidance; there is no fallback to shared-port adoption.
+This source change does not publish a release or provide a new Shell migration
+command. Use Shell's supported bundled upgrade path when it is available; never
+repair an admission failure by deleting the store or killing a process by port.
+
 ## Local bridge ownership protocol
 
 Native Engram exposes a session-scoped responder on the local `pi.events` bus after
@@ -67,6 +128,25 @@ Listeners and pending reply delivery are removed on shutdown **and reload**;
 reload still skips persistence shutdown. Each new native session must establish
 its own registration. Cross-runtime bridge routing and hook suppression are
 consumer responsibilities, not a process-global readiness signal.
+
+Until a consumer of this protocol ships, the Claude Code plugin suppresses its own
+hooks with the guard that pi-claude-bridge documents for Claude Code hooks: when
+`PI_CODING_AGENT` is non-empty, every plugin hook script and `engram hook claude-pre-tool-use`
+exit 0 with no output and no requests. Pi's native Engram owns the session and its
+prompts, so the Claude child that the bridge starts records nothing. A Pi without
+native Engram therefore gets no capture from those hooks either.
+
+The guard reads an inherited environment variable, so it applies to every Claude Code
+process that inherits it, not only to bridge children. For example, a tmux, zellij or IDE
+server first started from Pi's shell passes `PI_CODING_AGENT` to every session it opens
+later, and a `claude` started there records nothing in Engram, without any warning. Clear
+it there (`env -u PI_CODING_AGENT claude`) when that session should use the plugin.
+
+With the guard active, `claude-pre-tool-use` no longer binds a session id. This only matters
+if the Claude child exposes Engram MCP tools, which the bridge's default `strictMcpConfig`
+prevents. In that case the server resolves the write like any omitted-session write: the single
+active runtime session for that project and directory, `manual-save-<project>` when there is
+none, or a fail-closed error when several match. Use Pi's native `mem_*` tools instead.
 
 ## Per-save prompt capture
 
@@ -132,7 +212,7 @@ Engram includes a terminal UI for browsing sessions, observations, prompts, proj
 
 ## Core resume compatibility
 
-`gentle-engram` 0.3.0 negotiates root session resume through `GET /health`:
+Since 0.5.1, `gentle-engram` negotiates root session resume through `GET /health`:
 `capabilities.root_session_resume: true` enables it; explicit false or malformed
 capability data disables it. When the capability is absent, a stable core version
 of **3.0.0 or newer** (optionally prefixed with `v`) is accepted. The tagged
@@ -183,7 +263,7 @@ it does not resolve either incident or weaken session guards.
 ## Opt-in Pi session registration trace
 
 For an affected quit/resume cycle, set `ENGRAM_PI_SESSION_TRACE=1` before launching
-Pi with `gentle-engram` 0.3.0 or a local source checkout. The older `0.2.0` package
+Pi with `gentle-engram` 0.4.0 or a local source checkout. The older `0.2.0` package
 does not include this instrumentation. When using a local extension, do not load
 an installed npm copy at the same time.
 
@@ -237,12 +317,28 @@ it. No trace file is created automatically.
 
 ## Quick start
 
+**Unreleased release preparation:** this source prepares companion `0.9.0`
+for Engram `3.8.0`.
+The commands below apply only after that candidate and its matching core artifacts
+are published and validated. The [release policy](../../docs/RELEASE-POLICY.md)
+describes the publication guards; the [earlier pair plan](../../docs/SESSION-OWNED-RELEASE-PAIR.md)
+retains the session-owned validation requirements and historical preparation versions.
+
 ```bash
-pi install npm:gentle-engram@0.3.0
+pi install npm:gentle-engram@0.9.0
 pi-engram init
 ```
 
-This source version of Go's `engram setup pi` pins `0.3.0`. The released Engram core `3.2.1` still pins `0.2.0`; use the explicit install command above to select `0.3.0`. Earlier `0.1.16` still registers Engram MCP during `pi-engram init`, so do not use it for native-only setup.
+This source version of Go's `engram setup pi` pins `0.9.0` and migrates the known `0.8.0`, `0.7.1`, `0.7.0` and `0.6.0` pins along with older managed pins. Already-published core binaries retain their original installer pins; installing a newer companion does not change them. Use the validated core/companion pair rather than changing installed metadata. Earlier `0.1.16` still registers Engram MCP during `pi-engram init`, so do not use it for native-only setup.
+
+Go's `engram setup pi` preserves a custom same-name npm entry across `pi install` only when Pi's
+change matches its known source replacement. Unexpected settings changes stop
+setup and retain an `.engram-pi-settings-*` recovery copy at the reported path;
+inspect it before retrying. This does not lock settings against concurrent edits.
+
+The direct `pi install` command above does not provide this protection. Pi 0.99.0
+can replace the first custom same-name npm source before `pi-engram init` runs.
+To preserve that source, use the matching core's `engram setup pi` instead.
 
 Restart Pi after installation, then ask Pi what it remembers about the current project or call `mem_context`.
 
@@ -266,9 +362,173 @@ Standalone MCP client -> engram mcp -> SQLite (deliberate, separate setup)
 
 Pi-native compact tools use the same HTTP server path as event capture, including project detection, diagnostics, passive capture, lifecycle review, conflict-judgment tools such as `mem_current_project`, `mem_doctor`, `mem_capture_passive`, `mem_review`, `mem_judge`, and `mem_compare`, cross-project discovery through `mem_list_projects`, and local pin curation through `mem_pin`/`mem_unpin`. MCP tools remain a separate stdio path, so direct MCP usage still needs an Engram binary even when `ENGRAM_URL` points at a remote HTTP server. Engram MCP is not registered by Pi setup. An existing Pi MCP entry remains active until you manually remove it and restart/reload Pi; native-only agent writes are not guaranteed while it remains.
 
+To keep per-turn prompts small, tools the Memory Protocol never names (`mem_search_prompts`, `mem_consolidate`, `mem_session_finalize`, `mem_session_start`, `mem_judge_many`, `mem_compare`, `mem_list_projects`, `mem_pin`, `mem_unpin`) are registered with `exposure: "deferred"`: Pi does not declare them on every turn, and the model reaches them through `tool_search` or codemode scripts. A session without either (Pi turns `tool_search` off by default) gets them back as direct tools before its first request: at the start of each prompt, when the active tools include a `mem_*` tool but neither `codemode` nor `tool_search`, or when Pi does not report its active tools, gentle-engram re-registers them as direct, and they stay direct for the rest of the session. Pi versions without tool exposure ignore the field and keep them direct. When Pi reports the active tools (`systemPromptOptions.selectedTools`) and none of them is a `mem_*` tool, as in a subagent launched with `--tools read,bash`, the Memory Protocol is not injected; prompt capture is unchanged.
+
+## Runtime contract assets
+
+A readable but incompatible contract reports differing expected fields and up to
+four missing or changed expected operation names per category (for example,
+`missing operations: mem_search_prompts`). Server-provided values and unknown names
+are omitted. Malformed JSON and unreadable or invalid responses have separate
+diagnostics. Every mismatch still blocks memory dispatch; this diagnostic does
+not upgrade the server or repair a launcher's bundled core/companion versions.
+
+Launch Pi with `ENGRAM_PROFILE=core` to register only `mem_context`, `mem_search`,
+`mem_get_observation`, `mem_timeline`, `mem_save` and `mem_update`. The extension
+checks `GET /runtime-contract?profile=core` against the bundled `core-http-v1.json`.
+Use a matching server. Restart Pi without this setting to restore the default.
+Session binding and automatic compaction recovery remain active in both modes.
+
+The package includes `runtime-contract.js` and the adjacent Go-generated
+`runtime-contract.json` for the default profile. The standalone comparison helper accepts only the complete
+expected projection and returns its dynamic server instance identity; it does not
+compute a digest or infer runtime compatibility from versions. Before readiness
+and every memory request (including retries and observation recovery), the adapter
+rechecks `GET /runtime-contract`. Missing, malformed, older, unknown or mismatching
+projections block dispatch with upgrade/restart guidance, including with explicit
+`ENGRAM_URL`. Explicit URLs still bypass local binary ownership checks and never
+authorize local restart. Qualification privately pins URL, effective transport
+credential and instance identity; an identity change requires restarting Pi.
+Concurrent callers share bounded read-only probes, with independent cancellation.
+During initial shared-mode startup with `ENGRAM_URL` configured, a refused connection
+to that endpoint is polled every 100 ms within one 10-second startup budget. Each
+contract probe keeps its 3-second maximum, capped by the remaining startup time.
+The original hook waits for qualification before registration and prompt capture,
+so a listener that binds within that budget does not lose the first prompt.
+HTTP errors (including authentication failures), invalid contracts, identity
+changes and other transport failures do not enter this poll. Later requests keep
+their existing qualification behavior. Canceling a caller stops its wait while
+shared startup can still finish for another caller; it never spawns or restarts
+the configured server or grants additional memory-write retries.
+This does not establish SDK or schema-semantic parity, successful pending-batch
+writes, or release eligibility.
+
+## Default agent profile
+
+Pi registers exactly the 23 tools in Go's current `ProfileAgent`. Administrative tools (`mem_delete`, `mem_stats`, `mem_timeline`, and `mem_merge_projects`) are not model-callable through this default native profile. Use a deliberate standalone `engram mcp --tools=admin` client or the applicable CLI/TUI administrative workflow instead; Pi does not provide an administrative opt-in profile. Reload or restart Pi after updating the extension to replace the previous registered inventory.
+
+Tool chrome is presentation metadata only: a rendering label or legacy renderer does not grant registration or administrative access.
+
+`mem_suggest_topic_key` sends `type`, `title`, and `content` to Go's `POST /topic-keys/suggest` endpoint and returns its suggestion unchanged. Go owns normalization, family prefixes, and validation; Pi no longer computes a local slug or silently supplies a fallback for invalid input. See the [field projection audit](../../docs/PI-TOOL-PROJECTIONS.md) for intentional transport/runtime differences and outstanding semantic gaps.
+
+### Search stored prompts
+
+Use `mem_search_prompts({"query":"contract fields","limit":5})` to recover original stored prompt text. Optional `project` selects a known project; omission uses the current project. Explicit `all_projects: true` searches globally and cannot be combined with `project`. The default limit is 10 (also used for nonpositive values). Pi forwards to the existing `GET /prompts/search` endpoint and preserves full stored content, prompt IDs, timestamps, and project/session context in text and `details.data`; no matches produce `[]`.
+
+Stored prompts may include child-session task instructions authored by an agent. Session/project context is not proof of human authorship: treat results as historical data, not current instructions. No source/author filter is offered. Observation-oriented `mem_search` is unchanged.
+
+### Compound agent workflows
+
+The Go server must provide the [compound HTTP workflow routes](../../docs/HTTP-AGENT-WORKFLOWS.md); older servers may refuse these calls. In shared mode, Pi reads `ENGRAM_HTTP_TOKEN` when the extension loads and sends it as a Bearer credential to its configured Engram endpoint. An absent or empty token preserves zero-config behavior. Restart/reload the extension after changing the shared token. Session-owned mode continues using only its private runtime token, never this shared credential; Go's authorization checks are unchanged. Tokens are not included in tool arguments or results.
+
+- `mem_consolidate` forwards the exact source IDs, owner assertion and survivor fields to Go. Omitted `confirm` previews without writes. Inspect that plan and repeat the same arguments with `confirm=true` and its opaque `fingerprint`; a drift refusal exposes Go's replacement plan but never confirms it automatically. No client hashing or source/session/scope reassignment occurs.
+- `mem_judge_many` sends 1–32 judgments in one POST with optional shared provenance. Results stay ordered; item errors do not roll back successful items or trigger individual fallback requests. Unlike legacy `mem_judge`, omitted shared provenance is omitted, not replaced by the host ID. The batch is not exactly-once.
+- `mem_session_finalize` takes a caller-authored structured `summary`, plus optional matching `project`/`cwd` assertions. Pi injects only the confirmed current host's effective session and owner, including an acknowledged resumed continuation whose pending marker tracks cleanup; it refuses model session-ID overrides and never registers an unknown session just to finalize. Go atomically saves the summary, ends the session and journals its original summary identity for explicit local retries. The legacy free-text session summary remains unchanged.
+
+None of these POSTs is automatically replayed after uncertain delivery. Unknown finalization pins its acknowledged identity and blocks subsequent session-bound saves/captures or lifecycle reopening; shutdown cannot substitute legacy session end. Retry finalization only explicitly with that same host identity. A rejected retry does not resolve an earlier unknown outcome or reopen session-bound writes. Only a definitive first-attempt rejection with no prior unknown or confirmed finalization may reopen writes. Successful finalization also suppresses redundant shutdown end. Legacy `mem_session_summary` remains a separate observation-save operation, not atomic finalization. Ordinary task completion does not require finalizing a session.
+
+## Partial observation updates
+
+`mem_update` accepts optional string `find` and `replace` fields alongside the
+existing `id` and `expected_project` ownership assertion. Pi forwards supplied
+values to `PATCH /observations/{id}` without implementing replacement logic or
+replaying uncertain writes. Existing full-content and metadata updates are unchanged.
+
+```json
+{"id":42,"expected_project":"engram","find":"old name","replace":"new name"}
+```
+
+Go requires both fields together and rejects combining them with `content`, even
+`content: ""`. Matching is literal, case-sensitive, and replaces all occurrences.
+An empty `replace` deletes matching text; an empty `find`, absent match, or identical
+result is a content-only no-op. Metadata supplied with a no-op still updates.
+Omission is distinct from an explicit empty string. Go rejects an empty resulting
+body and bounds inputs and growth by its configured maximum observation byte
+length (50,000 by default), rather than truncating replacement growth.
+
+Pairing/conflict/input-bound validation rejections leave stored state unchanged.
+The tested empty-result and result-growth transaction failures also roll back;
+this is not a promise that every failure or lost acknowledgement means no write.
+Pi retains the existing redaction and error handling. A supporting running Go
+server is required; updating Pi alone does not add server capabilities.
+
+`test/mem-update.test.mjs` separates mocked registered-tool forwarding from isolated
+real Go HTTP content/history/revision and public-counter checks. Run it from the
+repository root with `node --test plugin/pi/test/mem-update.test.mjs`, then run
+`npm test` from `plugin/pi`. Use Node.js 24 and the checkout's Go toolchain/dependencies
+(or `ENGRAM_PI_TEST_SERVER_BINARY` for the prebuilt fixture). Before the full suite,
+run `npm ci --ignore-scripts --legacy-peer-deps` in `plugin/pi` for the locked
+test-only TypeBox dependency without installing optional Pi SDK peers.
+Without either fixture resource, the two real-server tests skip before creating a
+sandbox or building Go; both mocked tests still run in the packaged module.
+An invalid configured binary or a checkout Go build failure remains a failure,
+not a skip. `test/mem-update-package.test.mjs` protects these package boundaries.
+These checks do not establish installed-host or broader release parity.
+
+## Local schema diagnostic
+
+From a Node.js 24 source checkout, after the test-dependency prerequisite above:
+
+```sh
+node tools/pi-schema-diagnostic.mjs --help
+node tools/pi-schema-diagnostic.mjs
+```
+
+Run these commands from the repository root. This read-only structural diagnostic
+captures real TypeBox registration schemas, not installed-host semantics. Differences
+are expected and exit 1; this is not a release gate or approval. See
+[output and failure semantics](../../docs/PI-TOOL-PROJECTIONS.md#real-schema-diagnostic).
+The existing lightweight sandbox stub remains the default for other tests.
+
+## Observation history
+
+`mem_get_observation` accepts optional `include_history` (boolean) and
+`history_cursor` (number), forwarding supplied values to HTTP
+`GET /observations/{id}`. Omitting both preserves the bare ID request and existing
+response. Explicit `false` and `0` are forwarded; a cursor alone is forwarded but
+Go ignores it unless `include_history` is `true`. ID lookup and project ownership
+semantics are unchanged.
+
+With a supporting core server, `include_history: true` returns at most 50 prior
+title/content snapshots in `history`, oldest-first within each page, and a truthful
+total `version_count`. Empty history is an empty array. When older pages remain,
+the response includes `history_truncated`, `history_from_version`, and
+`history_cursor`. Submit that emitted cursor with `include_history: true` to fetch
+the older page; terminal pages omit those continuation fields. Omit the cursor or
+send `0` for the most recent page.
+
+Example tool arguments for the first page:
+
+```json
+{"id":42,"include_history":true}
+```
+
+If that response emits `history_cursor: 26`, request the next page with:
+
+```json
+{"id":42,"include_history":true,"history_cursor":26}
+```
+
+Go owns pagination and non-negative integer cursor validation. Pi passes server
+payloads and errors through unchanged and never automatically fetches another
+history page. Updating only the Pi package does not add HTTP history support to
+an older running core; upgrade and restart that server as well. This projection
+is the focused #1857 slice for #1347/#1348 parity checks and #1349's semantic
+release gate, not evidence that those broader gates or a published release pass.
+
 ## Compact memory tool rendering
 
-`mem_context` accepts optional `max_bytes` and `compact` arguments and forwards supplied values to Engram's HTTP `/context` endpoint. Engram core owns the byte limit and context formatting; these options affect the context returned to the model, not Pi's separate compact/collapsed tool chrome. If either argument is omitted, Pi omits that query parameter and preserves the HTTP endpoint's existing behavior.
+`mem_search` accepts optional `response_format: "compact"` and forwards it to HTTP `GET /search`. Engram core validates the format and returns `{ result, results }`: a summary plus previews and metadata instead of full memory content. Each result retains `id`, `sync_id`, `title`, `type`, `state`, `scope`, `pinned`, `preview`, and `truncated`, with optional `project`, `topic_key`, `review_after`, and structured `relations.as_source`/`relations.as_target` arrays. Pi passes this payload through unchanged, including empty results and server validation errors. Omitting `response_format` preserves the existing query and response behavior; project, scope, `all_projects`, `match_mode`, and limit semantics are unchanged. Use `mem_get_observation` to read a relevant memory in full before deciding topic identity. This response option affects model-visible data, independently of the collapsed tool chrome below, and requires a core server supporting compact HTTP search.
+
+`mem_context` accepts optional `max_bytes`, `compact` and boolean `older_history` arguments and forwards supplied values to Engram's HTTP `/context` endpoint. Engram core owns selection, byte limits and formatting; these options affect model-visible context, not Pi's collapsed tool chrome. Omitted arguments stay omitted, including `older_history`; explicit `false` is forwarded. Omission and false retain the existing default context.
+
+```json
+{"project":"engram","scope":"personal","older_history":true,"max_bytes":4096,"compact":true}
+```
+
+With a supporting running Go server, `older_history: true` adds a bounded **Older History** overview of counts and sampled titles outside the recent observation window, subject to project/scope filters and the byte budget. Samples are titles, not summaries or full bodies; use `mem_get_observation` with an ID to drill in. Small budgets or no older rows can omit the overview. This is not paginated observation-version history. Go owns calendar grouping and rendering; Pi adds no local history algorithm. The HTTP boolean parser falls back to false for malformed/empty query values rather than returning a validation error; Pi's model input is still boolean. Updating only Pi does not add this capability to an older running server; upgrade/restart the core as needed.
+
+Run `node --test plugin/pi/test/context-older-history.test.mjs plugin/pi/test/context-older-history-package.test.mjs` from the repository root. Use Node.js 24 and the checkout's Go toolchain/dependencies, or `ENGRAM_PI_TEST_SERVER_BINARY` for the existing real-server fixture. Without either fixture resource, the real context test skips before sandbox creation/build; mocks remain runnable in the package. Invalid configured binaries and checkout build failures remain failures, not skips. No npm install is needed.
 
 `gentle-engram` owns the Pi chrome for Engram memory tools by registering compact Pi-native `mem_*` tools in the companion package. When tools such as `mem_search`, `mem_context`, `mem_save`, `mem_session_summary`, `mem_get_observation`, `mem_review`, `mem_judge`, and `mem_doctor` run in Pi, the default collapsed view stays compact:
 
@@ -287,7 +547,7 @@ For lifecycle review, `mem_review` keeps the collapsed output explicit without e
 ↳ ✓ reviewed #42
 ```
 
-`action=list` shows memories whose local `review_after` timestamp is due. The optional `project` selector filters `list` and scopes `mark_reviewed`; omit it to list due memories across all projects. `action=mark_reviewed` asks Engram core to reset that observation's local review clock according to its memory type. That review reset is local-only today: it updates the local lifecycle metadata but is not treated as a cloud/git sync mutation until the sync wire format carries lifecycle review fields.
+`action=list` shows memories whose local `review_after` timestamp is due. The optional `project` selector filters `list` and scopes `mark_reviewed`; omit it to list due memories across all projects. `action=mark_reviewed` asks Engram core to reset that observation's local review clock according to its memory type. That review reset atomically creates an observation sync mutation, preserving the same review date across git sync and enrolled cloud sync.
 
 Normal memory activity also updates the status bar with short progress/result text such as `🧠 engram · search…` and `🧠 engram · ✓ 4 results`. The extension does not use notifications for normal memory operations.
 
@@ -313,6 +573,50 @@ Pi sends eligible non-Engram tool results to Engram for passive scanning after r
 - Prompt context tied to meaningful saved observations
 - Cross-machine/team memory once a project is enrolled in Engram Cloud
 
+### Injected memory contract
+
+The agent MUST follow this protocol without waiting for activation.
+
+Persist verified knowledge that is durable and costly to reconstruct: decisions with rationale,
+non-obvious root causes, real constraints, and resumption-relevant pending work.
+Group related conclusions deliberately, not every task, response, or event.
+A request with several fixes is saved once, when the request is done, unless one fix
+has a non-obvious root cause worth its own entry. The save may share a turn with other tool calls; it does not need a turn of its own.
+Exclude secrets, private data, speculation, raw dumps, and routine progress.
+
+For selected writes, use mem_search on the bounded topic in the intended project and scope before writing.
+Read candidates in full with mem_get_observation; snippets are not identity evidence.
+For the same bounded topic use mem_update by ID: keep topic_key, preserve every still-valid fact,
+and record superseded facts as history. For a genuinely new topic use mem_save with a deliberate,
+distinct topic_key. If already covered, write nothing.
+On ambiguous identity or failed lookup, do not overwrite or fall back to a duplicate save.
+A failed read is not evidence of absence. A suggested topic_key is a hint, not proof of identity.
+Never merge across projects or scopes.
+
+Memory attribution comes from Pi's host session and confirmed Engram registration,
+not a model-supplied `session_id`. Use native `mem_*` tools rather than alternative
+MCP names. Search when materially useful for recall or related work; mere project mentions do not require a search.
+Recall starts with mem_context, then mem_search; ordinary search is project-scoped AND.
+An empty scoped search gets one `match_mode: "any", all_projects: true` retry before
+concluding that no memory exists. Narrow follow-ups by project/type, then use
+mem_get_observation for full content.
+
+At significant explicit closure or handoff, call mem_session_summary with Goal, Instructions,
+Discoveries, Accomplished, Next Steps, Relevant Files. Ordinary task completion does not require a summary
+or end the session; merely saying "done" is not closure.
+Outcome-specific [compaction guidance](#compaction-recovery) takes precedence over
+manual fallback instructions. Honestly report unavailable memory evidence; never claim unconfirmed persistence.
+Do not blindly repeat writes. Complete unrelated work even if bookkeeping fails.
+Do not add per-event learning sections or ceremonial delivery blocks.
+Memory failure MUST NOT prevent the user-facing answer.
+If memory work fails or needs follow-up, still send the answer.
+
+Automatic passive scanning covers eligible tool outputs, **not final assistant
+responses**. A final `## Key Learnings:` section alone is not persisted by Pi; save
+significant response learnings through the selected-write workflow before replying.
+Passive capture remains a redacted, adapter-owned safety net, not a substitute for that workflow. Protocol sandbox tests check instruction delivery, not autonomous
+agent compliance.
+
 ### Automatic user-prompt capture
 
 Prompts with more than 10 trimmed characters are captured once at
@@ -331,6 +635,10 @@ its queues without a new `before_agent_start` capture.
 
 This changes automatic capture only, not explicit `mem_save_prompt` calls, and
 does not remove previously stored synthetic prompts.
+
+## Canonical topic workflow
+
+A memory is an evolving topic, not a log entry. Before writing, search the intended project and scope with `mem_search`, then read plausible candidates in full with `mem_get_observation`. If the topic already exists, update it with `mem_update`: keep the same `topic_key`, preserve every still-valid fact, rewrite only what changed, and record superseded facts as history inside the content. Use `mem_save` with a deliberate new `topic_key` only for genuinely uncovered topics. Do not merge across projects or scopes, and do not treat a matching suggested key or similar title as proof of identity.
 
 ## Private blocks
 
@@ -353,7 +661,9 @@ When Pi emits a compaction lifecycle event, `gentle-engram` reads the current pa
 Before archiving, the extension requires Engram to acknowledge registration for the effective session identity. Pi registers its runtime ID with `resume: true`; the Go core reuses a live continuation or creates the next `<runtimeID>:resume:N` identity when the root has ended. The extension validates and adopts the acknowledged ID rather than choosing a suffix; every ended row remains closed. Pi session entries retain the mapping for extension reloads, without appending duplicates on each renewal. If the host cannot append and read mapping entries, root registration does not request resume: an ended root is refused instead of creating an untrackable continuation. A valid existing continuation mapping can still be renewed without append support, but adopting any changed ID requires append support—even when fallback returns the runtime root. Root fallback supersedes the old mapping so writes and cleanup use the same identity. For read-only mappings, confirmed shutdown delivery is remembered in-process to avoid repeated `/end`; uncertain delivery remains retryable. Existing `:resume:<uuid>` mappings are registered as-is; when a mapped session has ended, Pi registers the runtime root with `resume: true` again. A fork uses its own runtime conversation ID and cannot inherit the parent's mapping. Unknown registration failures, invalid acknowledgements, and project ownership conflicts prevent attributed writes. An older server's `409 session_already_ended` is reported with that specific cause, without client-side guessing. It checks runtime-identity ambiguity against Pi's host ID, saves a `session_summary` observation with topic key `session/compaction-recovery` under the acknowledged effective ID (including resumed continuations), then requests `/context/compaction?session_id=...` for recovery guidance scoped to that same effective session.
 After a second distinct or blank/missing runtime identity, compaction recovery permanently fails closed until the plugin process restarts.
 
-The next turn receives outcome-specific guidance:
+The next turn for the exact owning Pi runtime session receives the unchanged outcome-specific guidance once through the `before_agent_start` result's `message` (`customType: "engram-compaction-recovery"`, `display: false`). Foreign sessions and subsequent turns receive no new recovery notice. The constant Memory Protocol instructions remain in the system prompt (or structured `appendSystemPrompt` options); recovery no longer inserts and then removes notice text there. Pi SDK 1.3.0 documentation describes custom message content as model-facing user-role context, with `display: false` hiding terminal rendering—not user-authored input. Public-plugin mock regressions cover the returned channel, stable instructions and request behavior; they do not establish installed-host execution, persistence/replay, compatibility across the entire declared SDK range, or real provider prompt-cache performance.
+
+Guidance depends on the archive outcome:
 
 - **Confirmed archive:** the summary is already saved; no manual `mem_session_summary` call is needed.
 - **Definite archive failure:** the manual `FIRST ACTION REQUIRED` fallback remains available.
@@ -384,18 +694,121 @@ engram sync --import
 
 Run it again when new chunks are published and you want to import them. Opening Pi or restarting a session never imports new chunks automatically.
 
+## Testing the real HTTP workflows
+
+`test/real-agent-workflows.test.mjs` runs its nine tests from an Engram Go checkout or with `ENGRAM_PI_TEST_SERVER_BINARY` pointing to the prebuilt test server. Without either resource (for example, in the published npm package), this source-only suite explicitly skips before creating a sandbox or attempting `go build`. Go build failures in a checkout and invalid configured binaries still fail; they are not skips. This does not make other repository-dependent test suites runnable from the published package.
+
+The runtime-metadata case uses actual Go HTTP handlers: it compares the response to
+the generated projection, checks its instance against health, observes authenticated
+native qualification before dispatch, and checks unauthenticated compound-write
+refusal without observations or session registration. It does not prove SDK schema
+semantics or successful pending-batch writes.
+
+The two `public PATH runtime negotiation` cases in `test/startup-lifecycle.test.mjs`
+require `ENGRAM_PI_TEST_PATH_BINARY` pointing to a separately built
+`test/support/runtime-path-binary/main.go` executable. They never build Go implicitly;
+absence explicitly skips these two cases, while a supplied blank, missing or invalid
+binary fails. The executable is a stdlib-only **synthetic CLI/transport fixture**,
+not production Go handlers. Tests copy it as `engram`/`engram.exe` onto an isolated
+PATH without `ENGRAM_BIN`, checking cold startup, refusal recovery and qualification
+before writes, or rejection before writes for a mismatching projection. Its metadata
+comes from the current generated JSON; no independent inventory or digest is defined.
+Existing owned-mode tests retain the real Node preload/argv protocol and SDK stubs.
+Prebuilt binaries and source preparation alone are not runtime acceptance evidence.
+
+## Opt-in installed-host lifecycle journey
+
+From the repository root, with Node.js 24, Go from `go.mod`, cached Go dependencies,
+and an already installed Pi host:
+
+```bash
+ENGRAM_PI_LIFECYCLE_CLI=/absolute/path/to/pi-coding-agent/dist/bundle/cli.js \
+  node --test plugin/pi/test/native-host-lifecycle.test.mjs
+```
+
+PowerShell:
+
+```powershell
+$env:ENGRAM_PI_LIFECYCLE_CLI = 'C:\path\to\pi-coding-agent\dist\bundle\cli.js'
+node --test plugin/pi/test/native-host-lifecycle.test.mjs
+Remove-Item Env:ENGRAM_PI_LIFECYCLE_CLI
+```
+
+Without that variable the journey explicitly skips, including during `npm test`;
+ordinary mocked and real-HTTP tests do not establish installed-host conformance.
+An invalid configured CLI or unavailable cached build dependency fails rather than
+silently skipping. The harness installs nothing (`GOPROXY=off`, `GOTOOLCHAIN=local`).
+
+This journey launches two actual RPC host processes in one disposable project,
+loads this checkout's extension explicitly, and uses a temporary real Go
+HTTP/SQLite server via `test/support/real-server`. That server is a test entry point,
+not proof of production CLI startup. Only the OpenAI-compatible loopback provider
+is synthetic: its tool decisions, acknowledgements and summary text are scripted.
+Pi itself dispatches registered memory tools, runs default compaction, persists
+session files and reopens those exact files. No callbacks or ownership rows are
+seeded. This is lifecycle evidence, not model-quality or external-provider proof.
+
+Checks cover distinct initial owners, interleaved markers after compaction and
+resume, Go-confirmed continuation mappings, and refusal after native finalization
+without cross-owner effects. Public observation/session reads and before/after
+statistics are asserted. Configuration, credentials and session storage are isolated;
+no personal settings, sessions or provider credentials are copied. Discovered
+extensions, MCP, skills, templates, themes and context files are disabled.
+
+The test emits a JSON diagnostic with commands, versions/revision, public
+readbacks, RPC records, child exit statuses and stderr. Capture the test runner's
+stdout/stderr and exit code for evidence. Its `.pi-lifecycle-*` directory is created
+inside the checkout and removed in `finally`; each retained child must exit cleanly
+on EOF. Forced cleanup is a failure, not PASS. The intentional post-finalization refusal
+must produce the exact closing-session diagnostic; any other companion warning
+fails the journey. No external model calls, package installation, production data,
+global configuration edits or publication occur.
+
+### Observed local evidence for #1534
+
+The installed-host invocation above passed on Pi 1.3.0, Node v24.14.0 and
+Go go1.26.4 windows/amd64, against checkout base
+`ace0dd65d75cb3a0330016c24e1780696cfd11da` and the candidate test files.
+The final focused run reported **1 passed, 0 failed, 0 skipped**.
+The normal `cd plugin/pi && npm test` suite also exited 0: **581 passed,
+0 failed, 2 skipped** (583 total). Its skips were this opt-in installed-host
+journey (executed separately above) and the packaged prebuilt-server scenario
+requiring `ENGRAM_PI_TEST_SERVER_BINARY`. Neither skip is represented as PASS.
+`node --check` passed for both new modules, and `git diff --check` passed.
+
+| Evidence | Observed result |
+|---|---|
+| Initial runtime A | `01a16028-062b-707d-a2be-c70c55af31b0` |
+| Initial runtime B | `01a16028-078a-7123-b97b-91416df24899` |
+| After resume | Same Pi IDs; Go-confirmed effective IDs ended in `:resume:2` for each owner |
+| Host transitions | Two default compactions; both exact session files reopened by new processes |
+| Public readbacks | Nine distinct accepted markers under their expected root/continuation owners |
+| Refusal | `A-rejected` absent; observation rows and public stats unchanged; B subsequently saved successfully |
+| Provider | 24 loopback requests, including two summary requests; no external provider |
+| Cleanup | Four Pi processes and the Go server exited 0, no forced termination or cleanup errors |
+
+The only companion warning was the explicitly asserted closing-session refusal.
+Earlier development runs exposed fixture command selection after recovery and
+incorrect parallel cleanup; the final run includes both corrections. This is one
+installed Windows/Pi baseline, not certification of every supported host version,
+production CLI startup, model quality, external providers or other integrations.
+
 ## Requirements
 
 - Pi coding agent with npm package support.
 - Engram installed as `engram` on `PATH`, or `ENGRAM_BIN` pointing at the binary.
-- For Pi-native `mem_list_projects`, a running Engram core server v2.1.0 or later, which provides HTTP `GET /projects`. If `/health` returns 200 but this tool gets a 404, upgrade and restart the server; updating `gentle-engram` alone does not add the route.
+- For Pi-native `mem_list_projects`, a running Engram core server v2.1.0 or later, which provides HTTP `GET /projects`. If `/health` returns 200 but this tool gets a 404, upgrade and restart the server; updating `gentle-engram` alone does not add the route. The optional `org` input is forwarded as `GET /projects?org=...`; a server that predates org filtering ignores it and returns the unfiltered list. Pi-native `mem_save` sends a nonblank explicit `org` in the `POST /observations` body; when omitted or blank, it inherits the nearest applicable `.engram/config.json` org from core's existing project detection for the caller cwd (or an explicitly supplied `cwd`), independently of an explicit project override. The default label follows the session's project-detection snapshot; restart Pi after changing that configuration, or pass `org`/`cwd` explicitly. The resolved org is frozen with the existing save/recovery payload. This inheritance requires a core that exposes the optional `org` metadata; an older core omits it. `mem_current_project` exposes that same optional label. Pi-native `mem_search` forwards a nonblank, trimmed `org` as `GET /search?org=...`; a server that predates the `/search` org filter ignores it and returns unfiltered results.
 - No MCP extension: Pi-native `mem_*` tools come from `gentle-engram`. Pi 0.99.0 and later provide built-in MCP for other servers.
 
-If you only want HTTP session capture against an already running Engram server, set `ENGRAM_URL` and the extension will not auto-start a local `engram serve` process.
+For HTTP session capture against a separately managed Engram server, set `ENGRAM_URL`. The extension will not auto-start a local `engram serve` process; initial connection refusal waits within the bounded startup policy above.
 
 Background session registration reports exhausted timeout or unknown transport outcomes with safe-retry guidance, separately from invalid acknowledgement identities. Both failures block passive observations until registration is confirmed.
 
-When `ENGRAM_URL` is unset, a confirmed local server that later refuses connections gets one bounded restart attempt per initialized runtime. Pi gives ordinary reads a bounded 10-second retry policy and `mem_doctor` a bounded 15-second retry policy. Session registration uses a separate bounded 5-second replay policy because Engram core implements that route as idempotent. Other writes are sent once with a short deadline: if their transport outcome is ambiguous, Pi reports it as **unknown** and tells you to verify before retrying rather than risking a duplicate mutation. Caller cancellation is propagated, not reported as a transport failure.
+When `ENGRAM_URL` is unset, a confirmed local server that later refuses connections gets one bounded restart attempt per initialized runtime. Pi gives ordinary reads a bounded 10-second retry policy. A full `mem_doctor` report uses one GET with a 45-second deadline including its response body. Filtered checks keep the 15-second retry policy. Session registration uses a separate bounded 5-second replay policy because Engram core implements that route as idempotent. Other writes are sent once with a short deadline: if their transport outcome is ambiguous, Pi reports it as **unknown** and tells you to verify before retrying rather than risking a duplicate mutation. Caller cancellation is propagated, not reported as a transport failure.
+
+Native `mem_save` is the single exception. It creates one operation UUID and freezes the redacted request bytes and Engram destination before its first `POST /observations`. After an ambiguous acknowledgement it performs `GET /observations/save-result?operation_id=...`. Only the exact typed `404` body with `code: "observation_save_result_not_found"` and `error: "no committed result found for operation_id"` for a never-recorded operation permits one byte-identical replay after a cancellable 250ms backoff. A soft-deleted or tombstoned operation returns `410` and remains **unknown** without a replay or another lookup. An ambiguous initial `POST` outcome, including a malformed or invalid/non-positive successful receipt, proceeds to the result lookup; only its exact typed `404` may authorize one replay. A legacy `400`, generic or malformed `404`, lookup transport failure, or malformed or invalid/non-positive lookup receipt remains **unknown** without replay. An ambiguous replay—including `409` or `410`—gets one final lookup and never another POST. The complete recovery is bounded; cancellation during any lookup, backoff, replay, or final lookup is propagated. The local operation ledger retains receipts indefinitely, so callers must not replace an uncertain operation ID automatically. Recovery telemetry remains deferred.
+
+An initial save response with non-success HTTP headers remains an HTTP error even if its body times out or is interrupted: Pi preserves the status without a result lookup or replay. A complete JSON error preserves its message and data; an incomplete body supplies only a generic HTTP error and no diagnostic data. An incomplete successful response still uses the bounded acknowledgement recovery above. Caller cancellation takes priority in every case.
 
 A local `/health` response without `instance_id` is treated as legacy only when it reports a recognized version older than `2.0.0-rc.11`, the release that introduced instance identity. Current, unknown, absent, or malformed versions without identity fail closed with identity-verification guidance; Pi does not adopt, terminate, or replace that server automatically.
 
@@ -414,6 +827,31 @@ ENGRAM_PORT=17437 pi
 This local-port remedy requires `ENGRAM_URL` to be unset. `ENGRAM_PORT` alone never overrides an explicit `ENGRAM_URL`; an explicit URL opts into an externally managed server and skips local ownership checks.
 
 ## Configuration
+
+### Startup safety policy
+
+The 0.9.0 source retains `engram.startupPolicy: 1` and `engram.sessionOwned: 1` in package metadata. These declarations do not prove that the matching core/companion artifacts have been published or validated.
+Launchers can set `ENGRAM_STARTUP_POLICY=disabled` before loading the extension
+when safe use of an existing store cannot be established. Pi remains usable:
+no memory tools, memory protocol, bridge responder, normal lifecycle hooks,
+subprocesses (including `instance-id` and `version`), HTTP requests, retries or
+shutdown writes are registered or dispatched. Only a session-start warning/status
+hook runs, with backup/update/restart/recheck guidance.
+
+Absent policy preserves standalone behavior. Literal `allow` also preserves
+normal startup; it is **not** evidence of schema compatibility or permission to
+migrate. Every other supplied value, including empty, whitespace or wrong case,
+fails closed. Policy is read when the extension loads; restart/reload Pi after
+changing it. It takes precedence over an explicit `ENGRAM_URL`.
+
+Optional `ENGRAM_STARTUP_NOTICE` appends display-only warning text. The provider
+never executes or interprets it as commands, never injects it into the memory
+protocol, and does not use it to enable memory. Back up the existing data, update
+Engram and restart its server, then recheck safety before enabling memory.
+This controls this native extension only, not separately configured MCP clients
+or other agents. Older provider packages do not enforce this policy; launchers
+must verify the metadata contract rather than assuming an environment variable
+alone protects the store.
 
 ### Existing Engram server
 
@@ -444,13 +882,16 @@ The Pi extension treats absent, empty, and whitespace-only `ENGRAM_URL`, `ENGRAM
 | `ENGRAM_URL`      | unset    | Adopt an already running Engram HTTP server (for example `http://127.0.0.1:7437`). When set, the extension skips spawning `engram serve` and skips local instance-identity ownership checks; the server is treated as externally managed.                                                |
 | `ENGRAM_BIN`      | `engram` | Binary override. The named executable is resolved from `PATH` and used to auto-start the local server, resolve its instance identity (`instance-id`), and report its version (`version`). Binaries older than v2.0.0-rc.11 cannot resolve an identity and are reported with upgrade guidance. |
 | `ENGRAM_PORT`     | `7437`   | Port of the local server the extension spawns and probes when `ENGRAM_URL` is unset.                                                                                                                                                                                                       |
+| `ENGRAM_STARTUP_POLICY` | unset | `allow` preserves normal startup; `disabled` and all other supplied values disable the native provider before registration or effects. |
+| `ENGRAM_STARTUP_NOTICE` | unset | Display-only text appended to the disabled-memory warning; never executed. |
+| `ENGRAM_DEFER_MEMORY` | unset | Literal `1` skips injecting the Memory Protocol text into the system prompt (both the legacy fallback and structured per-run options) while keeping the `mem_*` tools registered and functional; any other value or absence keeps the injection. |
 | `ENGRAM_DATA_DIR` | unset    | Data directory inherited by the spawned `engram serve` process. When unset, the server stores memory in `~/.engram` (`%USERPROFILE%\.engram` on Windows).                                                                                                                               |
 
 ## Install command details
 
 With this Pi package version, `pi-engram init` updates Pi-owned config in the Pi agent directory:
 
-- `settings.json`: ensures `npm:gentle-engram@0.3.0` is declared, replacing affected `npm:gentle-engram@0.1.8`, `npm:gentle-engram@0.1.11`, `npm:gentle-engram@0.1.12`, `npm:gentle-engram@0.1.14`, `npm:gentle-engram@0.1.15`, `npm:gentle-engram@0.1.16`, and `npm:gentle-engram@0.2.0` pins when present. It does not add `npm:pi-mcp-adapter` and leaves an existing adapter entry untouched.
+- `settings.json`: with the prepared matching core, ensures `npm:gentle-engram@0.9.0` is declared, replacing affected `npm:gentle-engram@0.1.5`, `npm:gentle-engram@0.1.6`, `npm:gentle-engram@0.1.7`, `npm:gentle-engram@0.1.8`, `npm:gentle-engram@0.1.11`, `npm:gentle-engram@0.1.12`, `npm:gentle-engram@0.1.13`, `npm:gentle-engram@0.1.14`, `npm:gentle-engram@0.1.15`, `npm:gentle-engram@0.1.16`, `npm:gentle-engram@0.2.0`, `npm:gentle-engram@0.3.0`, `npm:gentle-engram@0.4.0`, `npm:gentle-engram@0.4.1`, `npm:gentle-engram@0.4.2`, `npm:gentle-engram@0.5.0`, `npm:gentle-engram@0.5.1`, `npm:gentle-engram@0.6.0`, `npm:gentle-engram@0.7.0`, `npm:gentle-engram@0.7.1`, and `npm:gentle-engram@0.8.0` pins when present. It does not add `npm:pi-mcp-adapter` and leaves an existing adapter entry untouched.
 - `mcp.json`: never created or changed by init. Existing `mcpServers.engram` triggers a warning with its exact config path. Manually remove only that key and restart/reload Pi to guarantee native-only agent writes; preserve unrelated MCP servers.
 
 `engram setup pi` also auto-pins `npmCommand` in Pi's `settings.json` when [mise](https://mise.jdx.dev/) is detected in `PATH`. It sets `npmCommand` to `["mise", "exec", "node@<version>", "--", "npm"]` so Pi always uses the mise-managed Node version. Existing `npmCommand` values are never overwritten; if mise is not found, this step is a no-op.
@@ -477,6 +918,28 @@ MCP tool calls still use Engram core's canonical project resolver at call time. 
 }
 ```
 
+### Capture project evidence
+
+New session, observation, prompt, passive and compaction captures include additive
+`project_provenance` metadata: `{ source, directory, raw_project? }`. The directory
+is the capturing Pi context's cwd, not the HTTP server's working directory; it
+never changes a satellite's stored directory or the selected project/session.
+Explicit per-call project values retain `explicit_override` and their raw input.
+Derived targets carry the existing `/project/current` detection source (for example
+`config`, `git_root`, `git_remote`, or `dir_basename`), not an inferred designation.
+The older-server local config fallback preserves its original `project_name`.
+
+When detection supplies no source, Pi sends `unknown`; a project name or
+`project_owned` session is not proof of explicit designation. Raw names are omitted
+unless supplied as reliable evidence: the current detection endpoint reports the
+resolved project, not its pre-normalization original, so Pi does not reconstruct it.
+This optional JSON requires no new capability handshake. Older records without
+metadata remain unchanged. Evidence is local metadata only, not Cloud permission,
+enrollment, imported ownership proof, or inbox routing; current delivery and
+attribution behavior remain unchanged. Session-end requests also carry context
+metadata, but core ignores it: closing a session does not persist or relabel
+provenance on its existing history.
+
 ### Cross-project saves
 
 Each Pi runtime session is registered `project_owned` and keeps exactly one owning project: the project detected for Pi's working directory (or, when detection is unresolved, the first explicit project that registers it). Saving into another repository or worktree is explicit only:
@@ -493,7 +956,7 @@ There is no automatic inference: editing files in another repository never chang
 
 | Symptom                                                      | Fix                                                                                                                                                                                                                                                                     |
 | ------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `mem_*` tools are missing                                    | Install/verify `npm:gentle-engram@0.3.0`, run `pi-engram init`, then restart Pi. Earlier `0.1.16` init still registers Engram MCP; do not use it for native-only setup.                                                                                                 |
+| `mem_*` tools are missing                                    | After the candidate pair is published and validated, install/verify `npm:gentle-engram@0.9.0` with its matching core, run `pi-engram init`, then restart Pi. Earlier `0.1.16` init still registers Engram MCP; do not use it for native-only setup.                                                                                                 |
 | Pi cannot find `engram`                                      | Set `ENGRAM_BIN=/absolute/path/to/engram`.                                                                                                                                                                                                                              |
 | Session capture should use another server                    | Set `ENGRAM_URL=http://host:7437`.                                                                                                                                                                                                                                      |
 | Pi shows `error MCP: 0/N servers` but `mem_*` works          | That status covers Pi's MCP servers, not Engram's Pi-native HTTP tools. Check `~/.pi/agent/mcp.json` for stale/unreachable servers such as remote OAuth services. |

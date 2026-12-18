@@ -13,11 +13,20 @@
 #
 # MUST exit 0 always and output valid JSON — otherwise Codex blocks the message.
 
+ENGRAM_NATIVE_URL="${ENGRAM_URL:-}"
 ENGRAM_PORT="${ENGRAM_PORT:-7437}"
 ENGRAM_URL="${ENGRAM_URL:-http://127.0.0.1:${ENGRAM_PORT}}"
 
+# A UserPromptSubmit reply reaches the model only through
+# hookSpecificOutput.additionalContext - the field the Claude Code plugin has
+# used since #653. A top-level systemMessage renders to the terminal as
+# "UserPromptSubmit says: ..." and never reaches the model (issue #2526).
 print_toolsearch_message() {
-  printf '%s\n' '{"systemMessage":"CRITICAL FIRST ACTION — Execute this ToolSearch NOW before responding to the user:\nselect:mcp__engram__mem_save,mcp__engram__mem_search,mcp__engram__mem_context,mcp__engram__mem_session_summary,mcp__engram__mem_session_start,mcp__engram__mem_session_end,mcp__engram__mem_get_observation,mcp__engram__mem_suggest_topic_key,mcp__engram__mem_capture_passive,mcp__engram__mem_save_prompt,mcp__engram__mem_update,mcp__engram__mem_current_project,mcp__engram__mem_judge\n\nAfter loading tools, call mem_context to check for prior session history before responding."}'
+  if [ "${ENGRAM_PROFILE:-}" = core ]; then
+    printf '%s\n' '{"hookSpecificOutput":{"hookEventName":"UserPromptSubmit","additionalContext":"Engram core is active. Use mem_context only when prior context is missing or insufficient. Discover individual tools as needed."}}'
+    return
+  fi
+  printf '%s\n' '{"hookSpecificOutput":{"hookEventName":"UserPromptSubmit","additionalContext":"CRITICAL FIRST ACTION — Execute this ToolSearch NOW before responding to the user:\nselect:mcp__engram__mem_save,mcp__engram__mem_search,mcp__engram__mem_context,mcp__engram__mem_session_summary,mcp__engram__mem_session_start,mcp__engram__mem_session_end,mcp__engram__mem_get_observation,mcp__engram__mem_suggest_topic_key,mcp__engram__mem_capture_passive,mcp__engram__mem_save_prompt,mcp__engram__mem_update,mcp__engram__mem_current_project,mcp__engram__mem_judge\n\nAfter loading tools, call mem_context to check for prior session history before responding."}}'
 }
 
 # Load shared helpers
@@ -42,7 +51,7 @@ PROMPT=$(echo "$INPUT" | jq -r '.prompt // empty')
 if [ -n "$PROMPT" ] && [ -n "$SESSION_ID" ]; then
   (
     PROJECT=$(resolve_project "$CWD") || exit 0
-    IDENTITY=$(printf '%s' "$INPUT" | ENGRAM_URL="$ENGRAM_URL" ENGRAM_HOOK_OUTPUT=json engram hook codex-resolve 2>/dev/null) || exit 0
+    IDENTITY=$(printf '%s' "$INPUT" | engram_native_hook codex-resolve 2>/dev/null) || exit 0
     [ -n "$IDENTITY" ] || exit 0
     PROMPT_BODY=$(printf '%s' "$IDENTITY" | jq -esc --arg p "$PROJECT" --arg c "$PROMPT" '
       if length == 1 and (.[0].session_id | type) == "string" and (.[0].session_id | length) > 0
@@ -141,7 +150,7 @@ fi
 # Get session start time to check if session is > 5 minutes old
 SESSION_START=""
 if [ -n "$SESSION_ID" ]; then
-  IDENTITY=$(printf '%s' "$INPUT" | ENGRAM_URL="$ENGRAM_URL" ENGRAM_HOOK_OUTPUT=json engram hook codex-resolve 2>/dev/null) || IDENTITY=""
+  IDENTITY=$(printf '%s' "$INPUT" | engram_native_hook codex-resolve 2>/dev/null) || IDENTITY=""
   SESSION_URI=$(printf '%s' "$IDENTITY" | jq -esr 'if length == 1 and (.[0].session_id | type) == "string" and (.[0].session_id | length) > 0 then .[0].session_id | @uri else error("invalid identity") end' 2>/dev/null) || { echo "$OUTPUT"; exit 0; }
   SESSION_START=$(curl -sf "${ENGRAM_URL}/sessions/${SESSION_URI}" --max-time 0.2 2>/dev/null \
     | jq -r '.started_at // empty' 2>/dev/null)
@@ -226,7 +235,7 @@ if [ "$ELAPSED" -ge 900 ]; then
   if [ -z "$LAST_NUDGE_EPOCH" ] || [ "$(( NOW_EPOCH - LAST_NUDGE_EPOCH ))" -ge "$NUDGE_COOLDOWN" ]; then
     printf '%s' "$NOW_EPOCH" > "$NUDGE_STATE_FILE" 2>/dev/null || true
     OUTPUT=$(jq -n \
-      '{"systemMessage": "MEMORY REMINDER: It'\''s been at least 15 minutes since your last save. If you'\''ve made decisions, discoveries, or completed significant work, call mem_save now."}')
+      '{hookSpecificOutput: {hookEventName: "UserPromptSubmit", additionalContext: "MEMORY REMINDER: It'\''s been at least 15 minutes since your last save. If you'\''ve made decisions, discoveries, or completed significant work, call mem_save now."}}')
   fi
 fi
 
